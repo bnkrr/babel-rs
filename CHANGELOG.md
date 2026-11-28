@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.2
+
+- When a node withdraws a local origin and its alternate path leads back
+  through a split-horizon interface, promptly retract the old advertisement
+  on that interface. Neighbors with a backup exit can switch immediately.
+- Keep advertising a local origin when a learned route to the same prefix
+  expires. This prevents a second interruption after traffic switches to the
+  backup exit. Sequence-number requests also use the active local origin.
+
+Migration from 0.8.1 requires only a binary or library upgrade. Existing
+configuration files and public APIs are compatible.
+
 ## 0.8.1
 
 - Add independent daemon `policy.import`, `policy.announce`, and per-view
