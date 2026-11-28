@@ -146,6 +146,34 @@ fn seqno_request_for_different_origin_answers_with_local_origin() {
 }
 
 #[test]
+fn own_seqno_request_with_a_learned_backup_advances_the_local_origin() {
+    let mut e = engine(false);
+    e.handle(Event::Originate {
+        key: key(),
+        metric: 1024,
+        now_ms: 1,
+    });
+    learn(&mut e, "fe80::2", 2, 256, None, 10);
+    let seqno = e.sequence_number().wrapping_add(1);
+    let request = OutboundTlv::SeqnoRequest {
+        key: key(),
+        seqno,
+        hop_count: 64,
+        router_id: id(1),
+        sub_tlvs: vec![],
+    };
+    let actions = receive(&mut e, "fe80::3", vec![hello(), request], 20);
+    assert_eq!(e.sequence_number(), seqno);
+    let replies = updates(&actions);
+    assert!(!replies.is_empty());
+    assert!(
+        replies
+            .iter()
+            .all(|u| u.router_id == Some(id(1)) && u.seqno == seqno && u.metric == 1024)
+    );
+}
+
+#[test]
 fn unicast_reply_records_source_feasibility() {
     let mut e = engine(true);
     learn(&mut e, "fe80::2", 2, 0, None, 10);

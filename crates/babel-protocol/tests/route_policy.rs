@@ -417,3 +417,136 @@ fn import_context_retains_source_prefix_and_distinguishes_speaker_from_next_hop(
     assert_eq!(h.engine.selected_routes().len(), 1);
     assert_eq!(h.engine.selected_routes()[0].key, source_key);
 }
+
+#[test]
+fn withdrawing_local_exit_replaces_or_retracts_per_interface() {
+    for reload in [false, true] {
+        let (mut h, _) = relay();
+        let route = RouteKey::new(
+            "::/0".parse().unwrap(),
+            Some("fd42:1::/64".parse().unwrap()),
+        )
+        .unwrap();
+        let other = RouteKey::new(
+            "::/0".parse().unwrap(),
+            Some("fd42:2::/64".parse().unwrap()),
+        )
+        .unwrap();
+        h.update("in", "fe80::2", route, id(2), 10, 1024, 1600);
+        let origins = [(route, 256), (other, 128)].into();
+        h.engine.handle(Event::ReplaceOrigins {
+            origins,
+            now_ms: h.now_ms,
+        });
+        let event = if reload {
+            Event::ReplaceOrigins {
+                origins: [(other, 128)].into(),
+                now_ms: h.now_ms,
+            }
+        } else {
+            Event::Withdraw {
+                key: route,
+                now_ms: h.now_ms,
+            }
+        };
+        let withdrawn = h.engine.handle(event);
+        let repeated = h.tick(h.now_ms + 1000);
+        for actions in [&withdrawn, &repeated] {
+            assert_retracted(actions, "in", route);
+            let out: Vec<_> = updates(actions, "out")
+                .into_iter()
+                .filter(|u| u.key == Some(route))
+                .collect();
+            assert!(!out.is_empty());
+            assert!(
+                out.iter()
+                    .all(|u| u.router_id == Some(id(2)) && u.metric == 1120)
+            );
+            assert!(
+                updates(actions, "in")
+                    .iter()
+                    .all(|u| u.key != Some(other) || u.metric == 128)
+            );
+        }
+        assert!(h.engine.unreachable_routes().is_empty());
+        assert_eq!(h.engine.selected_routes()[0].router_id, id(2));
+        h.engine.handle(Event::Originate {
+            key: route,
+            metric: 256,
+            now_ms: h.now_ms,
+        });
+        let restored = h.tick(h.now_ms + 1000);
+        for interface in ["in", "out"] {
+            let out: Vec<_> = updates(&restored, interface)
+                .into_iter()
+                .filter(|u| u.key == Some(route))
+                .collect();
+            assert!(!out.is_empty());
+            assert!(
+                out.iter()
+                    .all(|u| u.router_id == Some(id(1)) && u.metric == 256)
+            );
+        }
+    }
+}
+
+#[test]
+fn split_horizon_resumes_after_withdrawal_retries() {
+    let (mut h, route) = relay();
+    h.update("in", "fe80::2", route, id(2), 10, 0, 1600);
+    h.engine.handle(Event::Originate {
+        key: route,
+        metric: 256,
+        now_ms: h.now_ms,
+    });
+    let withdrawn = h.engine.handle(Event::Withdraw {
+        key: route,
+        now_ms: h.now_ms,
+    });
+    assert_retracted(&withdrawn, "in", route);
+    for _ in 0..2 {
+        let retry = h.tick(h.now_ms + 1000);
+        assert_retracted(&retry, "in", route);
+    }
+    // A full dump still reports the learned path on the other interface.
+    h.now_ms = 15_000;
+    h.establish_neighbour("in", "fe80::2");
+    let dump = h.tick(16_000);
+    assert!(updates(&dump, "in").iter().all(|u| u.key != Some(route)));
+    assert!(
+        updates(&dump, "out")
+            .iter()
+            .any(|u| u.key == Some(route) && u.router_id == Some(id(2)))
+    );
+}
+
+#[test]
+fn expired_learned_backup_preserves_local_exit() {
+    let (mut h, route) = relay();
+    h.engine.handle(Event::Originate {
+        key: route,
+        metric: 1024,
+        now_ms: h.now_ms,
+    });
+    let learned = h.update("in", "fe80::2", route, id(2), 10, 256, 100);
+    assert_eq!(h.engine.selected_routes().len(), 1);
+    let expired = h.tick(h.now_ms + 3501);
+    assert!(h.engine.selected_routes().is_empty());
+    assert!(h.engine.unreachable_routes().is_empty());
+    let periodic = h.tick(16_000);
+    for interface in ["in", "out"] {
+        for actions in [&learned, &expired, &periodic] {
+            assert!(
+                updates(actions, interface)
+                    .iter()
+                    .filter(|u| u.key == Some(route))
+                    .all(|u| u.router_id == Some(id(1)) && u.metric == 1024)
+            );
+        }
+        assert!(
+            updates(&periodic, interface)
+                .iter()
+                .any(|u| u.key == Some(route))
+        );
+    }
+}

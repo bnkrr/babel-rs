@@ -110,6 +110,9 @@ impl Engine {
         self.tombstones.retain(|_, expires| *expires >= now_ms);
         routes_may_have_changed |= expired_tombstones != self.tombstones.len();
         self.advertised_until.retain(|_, until| *until >= now_ms);
+        for state in self.interfaces.values_mut() {
+            state.multicast_until.retain(|_, until| *until >= now_ms);
+        }
         let previous_sources = self.feasible.len();
         self.feasible
             .retain(|_, source| source.expires_ms >= now_ms);
@@ -185,6 +188,14 @@ impl Engine {
             if left > 1 {
                 self.pending_advertisements
                     .insert(key, (now_ms.saturating_add(1_000), left - 1));
+            } else if !self.originated.contains_key(&key)
+                && let Some(route) = self.selected.get(&key)
+                && let Some(state) = self.interfaces.get_mut(&route.interface)
+                && state.policy.split_horizon
+            {
+                // The reverse interface has received the scheduled retractions.
+                // Resume normal split-horizon silence on subsequent full updates.
+                state.multicast_until.remove(&key);
             }
         }
         let mut ihu_due: Vec<_> = self

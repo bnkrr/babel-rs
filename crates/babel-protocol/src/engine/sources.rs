@@ -15,21 +15,6 @@ impl Engine {
         if self.originated.contains_key(&key) && router_id != self.config.router_id {
             return vec![self.reply_to_route_request(key, requester, now_ms)];
         }
-        if let Some(route) = self.selected.get(&key).cloned()
-            && (route.router_id != router_id
-                || route.seqno == seqno
-                || seqno_gt(route.seqno, seqno))
-        {
-            return vec![self.update_action_to_candidate(
-                route.key,
-                route.router_id,
-                route.seqno,
-                route.metric,
-                requester,
-                now_ms,
-            )];
-        }
-
         if router_id == self.config.router_id
             && let Some(origin) = self.originated.get(&key).cloned()
         {
@@ -50,6 +35,21 @@ impl Engine {
                 Some(SendTiming::urgent(now_ms)),
             ));
             return actions;
+        }
+
+        if let Some(route) = self.selected.get(&key).cloned()
+            && (route.router_id != router_id
+                || route.seqno == seqno
+                || seqno_gt(route.seqno, seqno))
+        {
+            return vec![self.update_action_to_candidate(
+                route.key,
+                route.router_id,
+                route.seqno,
+                route.metric,
+                requester,
+                now_ms,
+            )];
         }
 
         if hop_count <= 1 {

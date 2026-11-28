@@ -30,6 +30,7 @@ impl Engine {
                 next_hello_ms: now_ms,
                 next_update_ms: now_ms,
                 last_full_update_ms: None,
+                multicast_until: BTreeMap::new(),
             });
         let mut actions = self.tick(now_ms);
         actions.push(Action::Send {

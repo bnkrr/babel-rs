@@ -98,16 +98,7 @@ impl Engine {
     ) -> Action {
         // A specific request requires a reply even on a split-horizon link.
         // Send it to the requester instead of interpreting suppression as loss.
-        let selected = self
-            .originated
-            .get(&key)
-            .map(|origin| (self.config.router_id, origin.seqno, origin.metric))
-            .or_else(|| {
-                self.selected
-                    .get(&key)
-                    .map(|route| (route.router_id, route.seqno, route.metric))
-            });
-        match selected {
+        match self.exported_route(key) {
             Some((router_id, seqno, metric)) => {
                 self.update_action_to_candidate(key, router_id, seqno, metric, destination, now_ms)
             }
@@ -142,6 +133,53 @@ impl Engine {
         }
     }
 
+    // The local origin describes delivery at this node. A selected learned
+    // route is retained as a backup and becomes exportable when that origin goes away.
+    fn exported_route(&self, key: RouteKey) -> Option<(RouterId, u16, u16)> {
+        self.originated
+            .get(&key)
+            .map(|origin| (self.config.router_id, origin.seqno, origin.metric))
+            .or_else(|| {
+                self.selected
+                    .get(&key)
+                    .map(|route| (route.router_id, route.seqno, route.metric))
+            })
+    }
+
+    fn multicast_update(
+        &self,
+        interface: &str,
+        key: RouteKey,
+        now_ms: u64,
+    ) -> Option<OutboundUpdate> {
+        let state = self.interfaces.get(interface)?;
+        let (router_id, seqno, metric) = self.exported_route(key).or_else(|| {
+            self.tombstones.contains_key(&key).then_some((
+                self.config.router_id,
+                self.sequence_number,
+                INFINITY,
+            ))
+        })?;
+        let update = self.advertisement(interface, key, router_id, seqno, metric);
+        if update.metric != INFINITY
+            && state.policy.split_horizon
+            && router_id != self.config.router_id
+            && self
+                .selected
+                .get(&key)
+                .is_some_and(|route| route.interface == interface)
+        {
+            // Suppress the new reverse path, but invalidate a finite route
+            // previously multicast here while neighbours could still use it.
+            return state
+                .multicast_until
+                .get(&key)
+                .filter(|until| **until >= now_ms)
+                .map(|_| self.advertisement(interface, key, router_id, seqno, INFINITY));
+        }
+        Some(update)
+    }
+
     pub(super) fn send_updates(
         &mut self,
         now_ms: u64,
@@ -151,108 +189,44 @@ impl Engine {
     ) -> Vec<Action> {
         let interfaces: Vec<_> =
             interface.map_or_else(|| self.interfaces.keys().cloned().collect(), |v| vec![v]);
-        let origins: Vec<_> = match only {
-            Some(key) => self
-                .originated
-                .get(&key)
-                .map(|origin| (key, origin.clone()))
-                .into_iter()
-                .collect(),
+        let keys: Vec<_> = match only {
+            Some(key) => vec![key],
             None => self
                 .originated
-                .iter()
-                .map(|(key, origin)| (*key, origin.clone()))
+                .keys()
+                .chain(
+                    self.selected
+                        .keys()
+                        .filter(|key| !self.originated.contains_key(key)),
+                )
+                .chain(self.tombstones.keys())
+                .copied()
                 .collect(),
-        };
-        let selected: Vec<_> = match only {
-            Some(key) => self.selected.get(&key).cloned().into_iter().collect(),
-            None => self.selected.values().cloned().collect(),
-        };
-        let tombstones: Vec<_> = match only {
-            Some(key) => self
-                .tombstones
-                .contains_key(&key)
-                .then_some(key)
-                .into_iter()
-                .collect(),
-            None => self.tombstones.keys().copied().collect(),
         };
         interfaces
             .into_iter()
             .filter_map(|interface| {
                 let policy = &self.interfaces.get(&interface)?.policy;
-                let split_horizon = policy.split_horizon;
-                let hello_interval_cs = policy.hello_interval_cs;
-                let send_timing =
-                    timing.unwrap_or_else(|| SendTiming::triggered(now_ms, hello_interval_cs));
+                let destination = policy.control_transport.multicast();
+                let send_timing = timing
+                    .unwrap_or_else(|| SendTiming::triggered(now_ms, policy.hello_interval_cs));
                 let mut tlvs = Vec::new();
-                for (key, origin) in &origins {
-                    if only.is_none_or(|wanted| wanted == *key) {
-                        let update = self.advertisement(
-                            &interface,
-                            *key,
-                            self.config.router_id,
-                            origin.seqno,
-                            origin.metric,
+                for &key in &keys {
+                    let Some(update) = self.multicast_update(&interface, key, now_ms) else {
+                        continue;
+                    };
+                    if update.metric != INFINITY {
+                        self.maintain_source(
+                            key,
+                            update.router_id.expect("finite update has a source"),
+                            Distance {
+                                seqno: update.seqno,
+                                metric: update.metric,
+                            },
+                            now_ms,
                         );
-                        if update.metric != INFINITY {
-                            self.maintain_source(
-                                *key,
-                                self.config.router_id,
-                                Distance {
-                                    seqno: origin.seqno,
-                                    metric: origin.metric,
-                                },
-                                now_ms,
-                            );
-                        }
-                        tlvs.push(OutboundTlv::Update(update));
                     }
-                }
-                for route in &selected {
-                    if only.is_none_or(|wanted| wanted == route.key) {
-                        let update = self.advertisement(
-                            &interface,
-                            route.key,
-                            route.router_id,
-                            route.seqno,
-                            route.metric,
-                        );
-                        // A previous specific unicast reply on this link may
-                        // need retracting, even though multicast uses split horizon.
-                        if split_horizon
-                            && route.interface == interface
-                            && update.metric != INFINITY
-                        {
-                            continue;
-                        }
-                        if update.metric != INFINITY {
-                            self.maintain_source(
-                                route.key,
-                                route.router_id,
-                                Distance {
-                                    seqno: route.seqno,
-                                    metric: route.metric,
-                                },
-                                now_ms,
-                            );
-                        }
-                        tlvs.push(OutboundTlv::Update(update));
-                    }
-                }
-                for key in &tombstones {
-                    if !self.originated.contains_key(key)
-                        && !self.selected.contains_key(key)
-                        && only.is_none_or(|wanted| wanted == *key)
-                    {
-                        tlvs.push(OutboundTlv::Update(self.advertisement(
-                            &interface,
-                            *key,
-                            self.config.router_id,
-                            self.sequence_number,
-                            INFINITY,
-                        )));
-                    }
+                    tlvs.push(OutboundTlv::Update(update));
                 }
                 if only.is_none()
                     && !tlvs.is_empty()
@@ -261,14 +235,7 @@ impl Engine {
                     state.last_full_update_ms = Some(now_ms);
                 }
                 (!tlvs.is_empty()).then_some(Action::Send {
-                    destination: self
-                        .interfaces
-                        .get(interface.as_str())
-                        .expect("interface exists")
-                        .policy
-                        .control_transport
-                        .multicast(),
-
+                    destination,
                     interface,
                     packet: OutboundPacket { tlvs },
                     timing: send_timing,
@@ -310,44 +277,6 @@ impl Engine {
                     })],
                 },
                 timing: SendTiming::urgent(now_ms),
-            })
-            .collect()
-    }
-
-    pub(super) fn advertise_learned(
-        &self,
-        route: &SelectedRoute,
-        metric: u16,
-        learned_interface: Option<&str>,
-        now_ms: u64,
-    ) -> Vec<Action> {
-        let interfaces: Vec<_> = self.interfaces.keys().cloned().collect();
-        interfaces
-            .into_iter()
-            .filter_map(|interface| {
-                let update =
-                    self.advertisement(&interface, route.key, route.router_id, route.seqno, metric);
-                if self.interfaces[&interface].policy.split_horizon
-                    && learned_interface == Some(interface.as_str())
-                    && update.metric != INFINITY
-                {
-                    return None;
-                }
-                Some(Action::Send {
-                    destination: self
-                        .interfaces
-                        .get(interface.as_str())
-                        .expect("interface exists")
-                        .policy
-                        .control_transport
-                        .multicast(),
-
-                    interface,
-                    packet: OutboundPacket {
-                        tlvs: vec![OutboundTlv::Update(update)],
-                    },
-                    timing: SendTiming::urgent(now_ms),
-                })
             })
             .collect()
     }

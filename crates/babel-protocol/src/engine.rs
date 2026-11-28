@@ -51,6 +51,8 @@ struct InterfaceState {
     next_hello_ms: u64,
     next_update_ms: u64,
     last_full_update_ms: Option<u64>,
+    // A finite multicast update may still be cached by neighbours on this link.
+    multicast_until: BTreeMap<RouteKey, u64>,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -218,7 +220,13 @@ impl Engine {
         let actions = self.handle_validated(event);
         // A lost policy-change update must not shorten a neighbor's old lifetime.
         for action in &actions {
-            if let Action::Send { packet, timing, .. } = action {
+            if let Action::Send {
+                interface,
+                destination,
+                packet,
+                timing,
+            } = action
+            {
                 for tlv in &packet.tlvs {
                     if let OutboundTlv::Update(update) = tlv
                         && update.metric != INFINITY
@@ -229,6 +237,12 @@ impl Engine {
                             .saturating_add(u64::from(update.interval_cs) * 35);
                         let previous = self.advertised_until.entry(key).or_default();
                         *previous = (*previous).max(until);
+                        if let Some(state) = self.interfaces.get_mut(interface)
+                            && *destination == state.policy.control_transport.multicast()
+                        {
+                            let previous = state.multicast_until.entry(key).or_default();
+                            *previous = (*previous).max(until);
+                        }
                     }
                 }
             }
@@ -326,6 +340,9 @@ impl Engine {
                     self.bump_sequence_number();
                     actions.push(Action::SequenceNumberChanged(self.sequence_number));
                 }
+                let timing = (!self.originated.contains_key(&key)
+                    && self.selected.contains_key(&key))
+                .then(|| SendTiming::urgent(now_ms));
                 self.originated.insert(
                     key,
                     Originated {
@@ -334,7 +351,7 @@ impl Engine {
                     },
                 );
                 actions.extend(self.reselect(now_ms));
-                actions.extend(self.send_updates(now_ms, Some(key), None, None));
+                actions.extend(self.send_updates(now_ms, Some(key), None, timing));
                 actions
             }
             Event::Withdraw { key, now_ms } => {
@@ -464,19 +481,13 @@ impl Engine {
                 self.hold_withdrawal(key, now_ms);
             }
             self.repeat_advertisement(key, now_ms);
-            actions.extend(self.send_updates(
-                now_ms,
-                Some(key),
-                None,
-                Some(SendTiming::urgent(now_ms)),
-            ));
         }
         for key in self.originated.keys().copied().collect::<Vec<_>>() {
             self.tombstones.remove(&key);
             self.repeat_advertisement(key, now_ms);
         }
         actions.push(self.route_snapshot());
-        actions.extend(self.send_updates(now_ms, None, None, None));
+        actions.extend(self.send_updates(now_ms, None, None, Some(SendTiming::urgent(now_ms))));
         actions
     }
 }

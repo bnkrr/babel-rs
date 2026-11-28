@@ -147,14 +147,19 @@ impl Engine {
             for pending_key in satisfied {
                 if let Some(pending) = self.pending_seqno.remove(&pending_key) {
                     if let Some(requester) = pending.requester {
-                        actions.push(self.update_action_to_candidate(
-                            key,
-                            router_id,
-                            update.seqno,
-                            metric,
-                            requester,
-                            now_ms,
-                        ));
+                        let reply = if self.originated.contains_key(&key) {
+                            self.reply_to_route_request(key, requester, now_ms)
+                        } else {
+                            self.update_action_to_candidate(
+                                key,
+                                router_id,
+                                update.seqno,
+                                metric,
+                                requester,
+                                now_ms,
+                            )
+                        };
+                        actions.push(reply);
                     }
                     self.recent_seqno.insert(
                         pending_key,
@@ -355,12 +360,12 @@ impl Engine {
             next.insert(key, selected_from_candidate(chosen));
         }
         self.selected = next;
-        for key in self.selected.keys() {
-            self.tombstones.remove(key);
-        }
+        self.tombstones.retain(|key, _| {
+            !self.selected.contains_key(key) && !self.originated.contains_key(key)
+        });
         let removed: HashSet<_> = before
             .keys()
-            .filter(|key| !self.selected.contains_key(key))
+            .filter(|key| !self.selected.contains_key(key) && !self.originated.contains_key(key))
             .copied()
             .collect();
         if !removed.is_empty() {
@@ -436,7 +441,7 @@ impl Engine {
             }
         }
         for (key, previous) in before {
-            if !self.selected.contains_key(key) {
+            if !self.selected.contains_key(key) && !self.originated.contains_key(key) {
                 self.repeat_advertisement(*key, now_ms);
                 actions.extend(self.send_retraction(*key, previous.seqno, now_ms));
                 let pending_key = (*key, previous.router_id);
@@ -467,52 +472,26 @@ impl Engine {
         let changed: Vec<_> = self
             .selected
             .iter()
-            .filter(|(key, selected)| {
-                before.get(key).is_none_or(|old| {
-                    old.router_id != selected.router_id
-                        || old.metric.abs_diff(selected.metric) >= 96
-                        || u32::from(old.metric.abs_diff(selected.metric)) * 4
-                            >= u32::from(old.metric.max(1))
-                })
+            .filter(|(key, route)| {
+                !self.originated.contains_key(key)
+                    && before.get(key).is_none_or(|old| {
+                        old.router_id != route.router_id
+                            || old.interface != route.interface
+                            || old.metric.abs_diff(route.metric) >= 96
+                            || u32::from(old.metric.abs_diff(route.metric)) * 4
+                                >= u32::from(old.metric.max(1))
+                    })
             })
-            .map(|(_, selected)| selected.clone())
+            .map(|(key, _)| *key)
             .collect();
-        for selected in &changed {
-            self.repeat_advertisement(selected.key, now_ms);
-            let mut advertisements = self.advertise_learned(
-                selected,
-                selected.metric,
-                Some(&selected.interface),
+        for key in changed {
+            self.repeat_advertisement(key, now_ms);
+            actions.extend(self.send_updates(
                 now_ms,
-            );
-            if before
-                .get(&selected.key)
-                .is_none_or(|previous| previous.router_id != selected.router_id)
-            {
-                for action in &mut advertisements {
-                    if let Action::Send { timing, .. } = action {
-                        *timing = SendTiming::urgent(now_ms);
-                    }
-                }
-            }
-            let finite = advertisements.iter().any(|action| match action {
-                Action::Send { packet, .. } => packet.tlvs.iter().any(
-                    |tlv| matches!(tlv, OutboundTlv::Update(update) if update.metric != INFINITY),
-                ),
-                _ => false,
-            });
-            if finite {
-                self.maintain_source(
-                    selected.key,
-                    selected.router_id,
-                    Distance {
-                        seqno: selected.seqno,
-                        metric: selected.metric,
-                    },
-                    now_ms,
-                );
-            }
-            actions.extend(advertisements);
+                Some(key),
+                None,
+                Some(SendTiming::urgent(now_ms)),
+            ));
         }
         actions
     }
