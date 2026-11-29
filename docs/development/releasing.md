@@ -98,8 +98,10 @@ builds two static musl bundles, including the configuration, systemd service,
 license, installation guide and `build-info.json`, then creates `SHA256SUMS`.
 [Binary installation](../../packaging/README.md) explains their use.
 
-Publication first creates a draft, attaches the validated assets, and makes it
-public after upload succeeds. Rerun a failed workflow to resume the same draft.
+Publication creates a draft and uses its release ID for upload and verification.
+If the draft or its uploaded assets take time to appear, the job retries reads
+with up to 15 seconds of backoff per verification. It makes the draft public
+after verifying the uploaded bytes. Rerun a failed workflow to resume the same draft.
 Existing notes, source and assets must match; the script never overwrites an
 existing asset or modifies an already published release. If a rebuild produces
 different bytes (for example after a toolchain update), inspect the draft and

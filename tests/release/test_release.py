@@ -8,6 +8,7 @@ import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -25,24 +26,34 @@ class FakeGitHub:
         self.fail_upload = False
         self.commit = "abc"
 
-    def __call__(self, *args):
+    def __call__(self, *args, missing_ok=False):
         self.operations.append(args)
         if args[:2] == ("api", "--paginate"):
             return json.dumps([[self.release] if self.release else []]).encode()
         if args[0] == "api" and "/commits/" in args[1]:
             return self.commit.encode()
-        if args[:2] == ("release", "create"):
-            self.release = {"id": 1, "tag_name": args[2], "draft": True, "prerelease": False,
-                            "body": Path(args[args.index("--notes-file") + 1]).read_text(), "assets": []}
-        elif args[:2] == ("release", "upload"):
-            for file in args[3:args.index("--repo")]:
-                path = Path(file)
-                asset_id = len(self.bytes) + 1
-                self.bytes[asset_id] = path.read_bytes()
-                self.release["assets"].append({"id": asset_id, "name": path.name})
-                if self.fail_upload:
-                    raise RuntimeError("connection interrupted during upload")
-        elif args[:3] == ("api", "--method", "PATCH"):
+        endpoint = "repos/example/babel-rs/releases"
+        upload_url = f"https://uploads.github.com/{endpoint}/1/assets"
+        if args[:4] == ("api", "--method", "POST", endpoint):
+            assert self.release is None, "duplicate draft"
+            fields = dict(arg.split("=", 1) for arg in args[4:] if arg not in ("-f", "-F"))
+            assert fields["draft"] == "true" and fields["target_commitish"] == self.commit
+            self.release = {"id": 1, "tag_name": fields["tag_name"], "draft": True, "prerelease": False,
+                            "body": fields["body"], "upload_url": upload_url + "{?name,label}", "assets": []}
+            return json.dumps(self.release).encode()
+        elif args == ("api", endpoint + "/1"):
+            return json.dumps(self.release).encode()
+        elif args[:3] == ("api", "--method", "POST") and args[3].startswith(upload_url + "?"):
+            path = Path(args[args.index("--input") + 1])
+            assert parse_qs(urlsplit(args[3]).query) == {"name": [path.name]}
+            expected_type = "application/x-gtar" if path.name.endswith(".tar.gz") else "application/octet-stream"
+            assert args[args.index("-H") + 1] == f"Content-Type: {expected_type}"
+            asset_id = len(self.bytes) + 1
+            self.bytes[asset_id] = path.read_bytes()
+            self.release["assets"].append({"id": asset_id, "name": path.name})
+            if self.fail_upload:
+                raise RuntimeError("connection interrupted during upload")
+        elif args[:4] == ("api", "--method", "PATCH", endpoint + "/1"):
             self.release["draft"] = False
         elif args[0] == "api" and "/releases/assets/" in args[1]:
             return self.bytes[int(args[1].rsplit("/", 1)[1])]
@@ -195,18 +206,22 @@ Older.
                 self.assertEqual(len(fake.release["assets"]), 3)
                 fake.operations.clear()
                 release.publish_release("example/babel-rs", "v0.6.0", "abc", "Notes", assets)
-                self.assertFalse(any(args[0] == "release" or "PATCH" in args for args in fake.operations))
+                self.assertFalse(any("--method" in args for args in fake.operations))
 
     def test_existing_release_conflicts_and_moved_tag_never_overwrite(self):
         with tempfile.TemporaryDirectory() as directory:
             _, output = self.bundles(Path(directory))
             assets = release.release_assets(output, "0.6.0", "abc")
-            for conflict in ("notes", "asset", "missing", "tag"):
+            for conflict, message in (("notes", "notes differ"), ("prerelease", "marked as a prerelease"),
+                                      ("asset", "checksum mismatch"), ("missing", "published release is incomplete"),
+                                      ("tag", "remote version tag")):
                 fake = FakeGitHub()
                 with patch.object(release, "gh", side_effect=fake):
                     release.publish_release("example/babel-rs", "v0.6.0", "abc", "Notes", assets)
                     if conflict == "notes":
                         fake.release["body"] = "Edited"
+                    elif conflict == "prerelease":
+                        fake.release["prerelease"] = True
                     elif conflict == "asset":
                         fake.bytes[1] = b"other build"
                     elif conflict == "missing":
@@ -214,27 +229,77 @@ Older.
                     else:
                         fake.commit = "moved"
                     fake.operations.clear()
-                    with self.assertRaises(ValueError):
+                    with patch.object(release.time, "sleep") as sleep, self.assertRaisesRegex(ValueError, message):
                         release.publish_release("example/babel-rs", "v0.6.0", "abc", "Notes", assets)
-                    self.assertFalse(any(args[0] == "release" or "PATCH" in args for args in fake.operations))
+                    sleep.assert_not_called()
+                    self.assertFalse(any("--method" in args for args in fake.operations))
 
-    def test_corrupt_upload_or_tag_move_during_upload_leaves_a_draft(self):
+    def test_fresh_draft_and_uploaded_assets_can_take_time_to_appear(self):
+        fake = FakeGitHub()
+        reads = 0
+
+        def delayed(*args, **kwargs):
+            nonlocal reads
+            # The releases list remains stale for the whole run.
+            if args[:2] == ("api", "--paginate"):
+                return b"[[]]"
+            data = fake(*args, **kwargs)
+            if args == ("api", "repos/example/babel-rs/releases/1"):
+                reads += 1
+                if reads == 1:
+                    self.assertTrue(kwargs["missing_ok"])
+                    return None
+                if reads == 3:
+                    snapshot = json.loads(data)
+                    snapshot["assets"].pop()
+                    return json.dumps(snapshot).encode()
+            return data
+
         with tempfile.TemporaryDirectory() as directory:
             _, output = self.bundles(Path(directory))
             assets = release.release_assets(output, "0.6.0", "abc")
-            for conflict in ("bytes", "tag"):
+            with patch.object(release, "gh", side_effect=delayed), patch.object(release.time, "sleep") as sleep:
+                release.publish_release("example/babel-rs", "v0.6.0", "abc", "Notes", assets)
+            self.assertEqual(reads, 4)
+            self.assertEqual(sleep.call_count, 2)
+            self.assertFalse(fake.release["draft"])
+            self.assertEqual([a["name"] for a in fake.release["assets"]], [p.name for p in assets])
+
+    def test_invisible_draft_times_out_without_recreating_or_publishing(self):
+        fake = FakeGitHub()
+
+        def invisible(*args, **kwargs):
+            if args == ("api", "repos/example/babel-rs/releases/1"):
+                return None
+            return fake(*args, **kwargs)
+
+        with patch.object(release, "gh", side_effect=invisible), patch.object(release.time, "sleep") as sleep:
+            with self.assertRaisesRegex(ValueError, "release 1 is not visible"):
+                release.publish_release("example/babel-rs", "v0.6.0", "abc", "Notes", [])
+        self.assertEqual(sleep.call_count, 4)
+        self.assertTrue(fake.release["draft"])
+        self.assertEqual(sum("--method" in args for args in fake.operations), 1)
+
+    def test_conflict_during_upload_leaves_a_draft(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _, output = self.bundles(Path(directory))
+            assets = release.release_assets(output, "0.6.0", "abc")
+            for conflict, message in (("bytes", "checksum mismatch"), ("notes", "notes differ"),
+                                      ("tag", "remote version tag")):
                 fake = FakeGitHub()
 
-                def gh(*args):
-                    result = fake(*args)
-                    if args[:2] == ("release", "upload"):
+                def gh(*args, **kwargs):
+                    result = fake(*args, **kwargs)
+                    if "--input" in args:
                         if conflict == "bytes":
                             fake.bytes[1] = b"corrupted in transit"
+                        elif conflict == "notes":
+                            fake.release["body"] = "Edited during upload"
                         else:
                             fake.commit = "moved during upload"
                     return result
 
-                with patch.object(release, "gh", side_effect=gh), self.assertRaises(ValueError):
+                with patch.object(release, "gh", side_effect=gh), self.assertRaisesRegex(ValueError, message):
                     release.publish_release("example/babel-rs", "v0.6.0", "abc", "Notes", assets)
                 self.assertTrue(fake.release["draft"])
 

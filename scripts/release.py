@@ -14,8 +14,11 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
+import sys
 import tarfile
 import tempfile
+import time
+from urllib.parse import urlencode
 
 from publish import (CARGO, ROOT, checked_commit, require_ci_tag_push,
                      require_source_tag, workspace_version)
@@ -183,8 +186,14 @@ def release_assets(assets, version, commit):
     return bundles + [checksums]
 
 
-def gh(*args):
-    return subprocess.check_output(["gh", *args], cwd=ROOT)
+def gh(*args, missing_ok=False):
+    result = subprocess.run(["gh", *args], cwd=ROOT, capture_output=True)
+    if result.returncode:
+        if missing_ok and b"(HTTP 404)" in result.stderr:
+            return None
+        sys.stderr.buffer.write(result.stderr)
+        result.check_returncode()
+    return result.stdout
 
 
 def find_release(repository, tag):
@@ -205,45 +214,67 @@ def publish_release(repository, tag, commit, notes, assets):
     check_remote_tag()
     release = find_release(repository, tag)
     if release is None:
-        with tempfile.TemporaryDirectory(prefix="babel-release-notes-") as directory:
-            path = Path(directory) / "notes.md"
-            path.write_text(notes)
-            gh("release", "create", tag, "--repo", repository, "--verify-tag", "--draft",
-               "--title", tag, "--notes-file", str(path))
-        release = find_release(repository, tag)
-    if release is None or (release.get("body") or "").strip() != notes.strip() or release.get("prerelease"):
-        raise ValueError("existing release notes or status differ; inspect before continuing")
+        release = json.loads(gh("api", "--method", "POST", f"repos/{repository}/releases",
+                                "-f", f"tag_name={tag}", "-f", f"target_commitish={commit}",
+                                "-f", f"name={tag}", "-f", f"body={notes}", "-F", "draft=true"))
+    release_id = release["id"]
+    endpoint = f"repos/{repository}/releases/{release_id}"
     expected = {p.name: p for p in assets}
-    existing = {a["name"]: a for a in release["assets"]}
-    if len(existing) != len(release["assets"]) or existing.keys() - expected.keys():
-        raise ValueError("existing release contains unexpected assets; refusing to replace them")
-    for name, asset in existing.items():
-        remote = gh("api", f"repos/{repository}/releases/assets/{asset['id']}",
-                    "-H", "Accept: application/octet-stream")
-        if digest(remote) != digest(expected[name].read_bytes()):
-            raise ValueError(f"existing asset differs: {name}; refusing to overwrite")
-    missing = [str(path) for name, path in expected.items() if name not in existing]
-    if not release["draft"]:
+
+    def read_release(after_upload=False):
+        # GitHub reads can lag a successful creation or upload. Retry reads
+        # against the same ID so we never repeat a write to catch up.
+        for delay in (0, 1, 2, 4, 8):
+            if delay:
+                time.sleep(delay)
+            data = gh("api", endpoint, missing_ok=True)
+            if data is None:
+                pending = f"release {release_id} is not visible"
+                continue
+            current = json.loads(data)
+            if current["id"] != release_id or current["tag_name"] != tag:
+                raise ValueError(f"release {release_id} no longer identifies {tag}")
+            if (current.get("body") or "").strip() != notes.strip():
+                raise ValueError(f"{tag}: release notes differ from the changelog")
+            if current["prerelease"]:
+                raise ValueError(f"{tag}: release is marked as a prerelease")
+            if after_upload and not current["draft"]:
+                raise ValueError(f"{tag}: release was published during asset upload")
+            existing = {a["name"]: a for a in current["assets"]}
+            if len(existing) != len(current["assets"]) or existing.keys() - expected.keys():
+                raise ValueError(f"{tag}: release contains duplicate or unexpected assets")
+            missing = expected.keys() - existing.keys()
+            if not after_upload or not missing:
+                return current, existing
+            pending = "uploaded assets are not visible: " + ", ".join(sorted(missing))
+        raise ValueError(f"{tag}: {pending} after 15 seconds of retries")
+
+    def verify_assets(existing):
+        for name, asset in existing.items():
+            remote = gh("api", f"repos/{repository}/releases/assets/{asset['id']}",
+                        "-H", "Accept: application/octet-stream")
+            if digest(remote) != digest(expected[name].read_bytes()):
+                raise ValueError(f"{tag}: asset checksum mismatch: {name}")
+
+    current, existing = read_release()
+    verify_assets(existing)
+    missing = [path for name, path in expected.items() if name not in existing]
+    if not current["draft"]:
         if missing:
             raise ValueError("published release is incomplete; refusing to change it")
         print(f"{tag}: already published with matching source, notes and assets")
         return
     if missing:
-        gh("release", "upload", tag, *missing, "--repo", repository)
-        uploaded = find_release(repository, tag)
-        if (uploaded is None or uploaded["id"] != release["id"] or not uploaded["draft"]
-                or (uploaded.get("body") or "").strip() != notes.strip()
-                or {a["name"] for a in uploaded["assets"]} != expected.keys()
-                or len(uploaded["assets"]) != len(expected)):
-            raise ValueError("draft changed or assets are incomplete after upload")
-        for asset in uploaded["assets"]:
-            remote = gh("api", f"repos/{repository}/releases/assets/{asset['id']}",
-                        "-H", "Accept: application/octet-stream")
-            if digest(remote) != digest(expected[asset["name"]].read_bytes()):
-                raise ValueError("uploaded asset checksum mismatch; leaving release as a draft")
+        upload_url = current["upload_url"].partition("{")[0]
+        for path in missing:
+            url = upload_url + "?" + urlencode({"name": path.name})
+            content_type = "application/x-gtar" if path.name.endswith(".tar.gz") else "application/octet-stream"
+            gh("api", "--method", "POST", url, "--input", str(path),
+               "-H", f"Content-Type: {content_type}")
+        _, uploaded = read_release(after_upload=True)
+        verify_assets(uploaded)
     check_remote_tag()
-    gh("api", "--method", "PATCH", f"repos/{repository}/releases/{release['id']}",
-       "-F", "draft=false", "-f", "make_latest=legacy")
+    gh("api", "--method", "PATCH", endpoint, "-F", "draft=false", "-f", "make_latest=legacy")
     print(f"{tag}: GitHub Release published", flush=True)
 
 
