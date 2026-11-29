@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.8.3
+
+- Reserve origin sequence numbers in blocks of 32 so repeated crashes can
+  resume ahead of the last advertisement, including across 16-bit wraparound.
+  Reservations run in the background. If storage is slow or unavailable,
+  routing continues and the writer retries the latest reservation.
+- Add optional daemon log rotation with `--log-file` or `BABEL_RS_LOG_FILE`.
+  The current and previous files each hold up to 1 MiB. With no file selected,
+  service managers can continue capturing the daemon's standard output.
+- Allow a daemon to start with no interface selectors. Reconcile interface
+  addresses in the background and keep route cleanup within the shutdown budget
+  when checkpoint storage is slow.
+
+**Upgrade and rollback.** Existing daemon configurations work unchanged. The
+daemon reads older identity and checkpoint files and writes version 3 of
+`state_file`. Before upgrading, keep a copy of the old file if you may need to
+roll back. Version 0.8.2 rejects the new file. Restore the old file with the
+daemon stopped when downgrading. Peers may need time to accept a stale sequence.
+
+**Embedding.** `SequenceStore` gains an optional `sequence_changed` callback
+with a default implementation. On shutdown, the final `persist` call can run
+concurrently with exporter cleanup. Embedders relying on their previous order
+must account for that overlap.
+
 ## 0.8.2
 
 - When a node withdraws a local origin and its alternate path leads back

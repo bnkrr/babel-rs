@@ -12,7 +12,7 @@ a synchronous engine. See the [project overview](https://github.com/bnkrr/babel-
 
 ## Status and compatibility
 
-Version 0.8.2 is usable within the documented support scope. Most project code
+Version 0.8.3 is usable within the documented support scope. Most project code
 was written by **OpenAI Codex**. Automated tests and RFC review do not guarantee
 correctness or replace an independent security audit. Pin deployed versions,
 validate upgrades on your topology, and review the
