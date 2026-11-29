@@ -40,7 +40,11 @@ write_config() {
   {
     printf 'router_id = "11:12:13:14:15:16:17:18"\n'
     printf 'state_file = "%s/rs.state"\n' "${runtime}"
-    printf '[[interfaces]]\nmatch = ["babel?"]\nlink_type = "wired"\nhello_interval_ms = %s\n\n' "${hello_interval_ms}"
+    if test "${6:-active}" = idle; then
+      printf 'interfaces = []\n'
+    else
+      printf '[[interfaces]]\nmatch = ["babel?"]\nlink_type = "wired"\nhello_interval_ms = %s\n\n' "${hello_interval_ms}"
+    fi
     if test -n "${origin}"; then
       printf '[[origins]]\ndestination = "%s"\n\n' "${origin}"
     fi
@@ -93,14 +97,14 @@ ip netns add "${ns_rs}"
 ip netns add "${ns_peer}"
 ip -n "${ns_rs}" link set lo up
 ip -n "${ns_peer}" link set lo up
-write_config "${runtime}/rs.toml"
+write_config "${runtime}/rs.toml" "" 23201 "" 1000 idle
 cat >"${runtime}/peer.conf" <<EOF
 ipv6-subtrees true
 redistribute proto 99 allow
 redistribute local deny
 EOF
 
-# The desired glob is valid even when it initially matches no interface.
+# Start idle before any interface selector exists.
 ip netns exec "${ns_rs}" env RUST_LOG=debug "${daemon}" run --config "${runtime}/rs.toml" --control-socket "${control_socket}" >"${runtime}/rs.log" 2>&1 &
 pid_rs=$!
 attempt=0
@@ -124,6 +128,10 @@ if wait "${pid_duplicate}"; then
 fi
 pid_duplicate=
 grep -q 'already owned' "${runtime}/duplicate.log"
+
+# Install the selection rule on the running daemon before the link exists.
+write_config "${runtime}/rs.toml"
+ip netns exec "${ns_rs}" "${daemon}" reload --socket "${control_socket}" >/dev/null
 
 create_link
 ip -n "${ns_peer}" -6 route replace blackhole "${prefix_initial}" proto 99
@@ -186,7 +194,7 @@ ip netns exec "${ns_rs}" "${daemon}" routes --socket "${control_socket}" --inter
 ip -n "${ns_rs}" -6 route del table 23202 "${prefix_initial}"
 wait_route "${ns_rs}" 23202 "${prefix_initial}" yes 8
 
-# The command acknowledges before the shared graceful shutdown path begins.
+# The control client receives an acknowledgement during orderly shutdown.
 ip netns exec "${ns_rs}" "${daemon}" shutdown --socket "${control_socket}" | grep -q 'accepted'
 wait "${pid_rs}"
 pid_rs=

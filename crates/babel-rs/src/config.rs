@@ -495,8 +495,6 @@ pub enum ConfigError {
     Read(#[from] std::io::Error),
     #[error("parse TOML configuration: {0}")]
     Parse(#[from] toml::de::Error),
-    #[error("interfaces must not be empty")]
-    NoInterfaces,
     #[error("shutdown_timeout_ms must be greater than zero")]
     InvalidShutdownTimeout,
     #[error("restart_recovery_seconds must be between 0 and 86400")]
@@ -589,9 +587,6 @@ impl Config {
             return Err(ConfigError::InvalidShutdownTimeout);
         }
         let mut interfaces = HashSet::new();
-        if self.interfaces.is_empty() {
-            return Err(ConfigError::NoInterfaces);
-        }
         for section in &self.interfaces {
             validate_patterns(&section.patterns, &mut interfaces)?;
             effective_interval(section.hello_interval_ms, "hello_interval_ms")?;

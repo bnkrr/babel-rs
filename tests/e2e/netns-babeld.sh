@@ -150,13 +150,13 @@ while ! ip -n "${ns_rs}" -6 route show table 20000 exact 2001:db8:200::/64 proto
 done
 
 # SIGTERM is graceful: owned routes are removed and the final sequence number
-# is checkpointed. A running daemon keeps only the Router-ID on disk.
+# plus one is saved. While running, the daemon reserves an aligned restart block.
 router_before=$(awk -F'"' '/^router_id/ { print $2 }' "${runtime}/rs.router-id")
-test -z "$(awk '/^sequence_number/ { print $3 }' "${runtime}/rs.router-id")" || { echo "running daemon retained a sequence checkpoint" >&2; exit 1; }
+test -n "$(awk '/^resume_seqno/ { print $3 }' "${runtime}/rs.router-id")" || { echo "running daemon has no reserved sequence" >&2; exit 1; }
 kill -TERM "${pid_rs}"
 wait "${pid_rs}" || true
 pid_rs=
-seq_before=$(awk '/^sequence_number/ { print $3 }' "${runtime}/rs.router-id")
+seq_before=$(awk '/^resume_seqno/ { print $3 }' "${runtime}/rs.router-id")
 test -n "${seq_before}" || { echo "graceful shutdown did not checkpoint its sequence number" >&2; exit 1; }
 attempt=0
 while ip -n "${ns_rs}" -6 route show table 20000 proto 203 2>/dev/null | grep -q .; do
@@ -178,11 +178,11 @@ while :; do
 done
 router_after=$(awk -F'"' '/^router_id/ { print $2 }' "${runtime}/rs.router-id")
 test "${router_before}" = "${router_after}" || { echo "Router-ID changed across restart" >&2; exit 1; }
-test -z "$(awk '/^sequence_number/ { print $3 }' "${runtime}/rs.router-id")" || { echo "restart did not consume the sequence checkpoint" >&2; exit 1; }
+test -n "$(awk '/^resume_seqno/ { print $3 }' "${runtime}/rs.router-id")" || { echo "restart did not reserve a new block" >&2; exit 1; }
 kill -TERM "${pid_rs}"
 wait "${pid_rs}" || true
 pid_rs=
-seq_after=$(awk '/^sequence_number/ { print $3 }' "${runtime}/rs.router-id")
+seq_after=$(awk '/^resume_seqno/ { print $3 }' "${runtime}/rs.router-id")
 test -n "${seq_after}" || { echo "second shutdown did not checkpoint its sequence number" >&2; exit 1; }
 test "${seq_before}" != "${seq_after}" || { echo "sequence number did not advance across restart" >&2; exit 1; }
 

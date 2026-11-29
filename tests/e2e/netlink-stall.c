@@ -29,7 +29,7 @@ static void record_hit(const char *variable) {
 }
 
 static int drop_dump(int fd, const void *buffer, size_t length) {
-    if (getenv("BABEL_TEST_FSYNC_ONLY") || length < sizeof(struct nlmsghdr) || !active()) return 0;
+    if (getenv("BABEL_TEST_SEQUENCE_FSYNC") || getenv("BABEL_TEST_FSYNC_ONLY") || length < sizeof(struct nlmsghdr) || !active()) return 0;
     int domain, protocol;
     socklen_t size = sizeof(int);
     if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &size) != 0 || domain != AF_NETLINK)
@@ -62,16 +62,21 @@ ssize_t send(int fd, const void *buffer, size_t length, int flags) {
 
 int fsync(int fd) {
     int matches = 1;
-    if (getenv("BABEL_TEST_FSYNC_ONLY")) {
+    const char *sequence_file = getenv("BABEL_TEST_SEQUENCE_FSYNC");
+    if (sequence_file || getenv("BABEL_TEST_FSYNC_ONLY")) {
         char name[64], path[4096];
         snprintf(name, sizeof(name), "/proc/self/fd/%d", fd);
         ssize_t length = readlink(name, path, sizeof(path) - 1);
         if (length < 0) matches = 0;
-        else { path[length] = 0; matches = strstr(path, ".fib-recovery.") != NULL; }
+        else { path[length] = 0; matches = strstr(path, sequence_file ? sequence_file : ".fib-recovery.") != NULL; }
     }
     if (matches && getenv("BABEL_TEST_STALL_FSYNC") && active()) {
         record_hit("BABEL_TEST_FSYNC_HIT");
-        for (;;) pause();
+        if (sequence_file) {
+            while (active()) usleep(10000);
+        } else {
+            for (;;) pause();
+        }
     }
     int (*original)(int) = dlsym(RTLD_NEXT, "fsync");
     if (!original) { errno = ENOSYS; return -1; }

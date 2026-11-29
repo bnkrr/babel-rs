@@ -190,6 +190,9 @@ change. See [Capacity](capacity.md) for all defaults and overload behavior.
 
 ## Interface rules
 
+Use an explicit top-level `interfaces = []` to run with no Babel interfaces.
+Reload the interface rules to attach links or detach the last one.
+
 Interface rules are evaluated in file order and the first matching rule owns
 the interface. Exact names, `*`, and `?` patterns are supported. An unmatched
 interface is not enabled; a rule with no current matches remains valid so that
@@ -296,23 +299,29 @@ explains how metric observations, selection and route export fit together.
 
 ## Router identity and restart state
 
-`state_file` stores the stable Router-ID and, after orderly shutdown, an
-optional sequence-number checkpoint. An explicit `router_id` overrides the
-stored identity; a checkpoint for a different identity is discarded. Both
-settings require a restart to change. Give each daemon its own state file.
+`state_file` stores the Router-ID and `resume_seqno`, the 16-bit origin sequence
+to use on the next start. An explicit `router_id` takes precedence. Give each
+daemon its own state file. Changes to either setting require a restart.
 
-Startup must be able to write the file and its parent directory: it consumes
-any checkpoint before advertising. While running, sequence changes cause no
-disk writes. SIGINT, SIGTERM and the control `shutdown` command attempt one
-final checkpoint, waiting at most one second. Save failures do not prevent cleanup, but are reported as a shutdown error afterward. The checkpoint's one-second limit also fits within the
-remaining global shutdown budget; a shorter `shutdown_timeout_ms` can interrupt
-it earlier. There is no separate checkpoint timeout or persistence interval.
+The daemon reserves sequence numbers in blocks of 32. At startup and on the last
+number of each block, a background writer saves the following restart point.
+Hello packets and periodic route advertisements do not advance the origin
+sequence or write this file. SIGINT, SIGTERM and control shutdown save the
+current sequence plus one, modulo 65536. The final checkpoint runs concurrently
+with network cleanup and has a one-second limit inside the total shutdown budget.
 
-The daemon migrates old state files automatically. After a crash or a missing
-checkpoint it uses a random sequence number, so recovery may take several
-minutes while peers expire older feasibility history. If the entire file is
-lost, a configured `router_id` still preserves identity; otherwise a new ID is
-generated. See [Architecture](../development/architecture.md#persistence-and-failure).
+Advertisements continue during slow or failed writes. The writer coalesces
+pending reservations and retries failures after five seconds. A crash before
+a reservation becomes durable can reuse a sequence already seen by peers.
+If the stored history is stale or missing, recovery can take minutes. A freshly
+generated Router-ID must be saved once before use. Configured IDs and existing
+IDs can start routing while the reservation is written.
+
+Version 1 and 2 checkpoints resume at the saved sequence plus one. Older files
+containing only an identity start with a random sequence. Losing the whole
+file also loses the identity unless `router_id` is configured. The new format
+is version 3. Older daemons such as v0.8.2 reject it on downgrade.
+See [Architecture](../development/architecture.md#persistence-and-failure).
 
 ## Cleanup after an interrupted exit
 

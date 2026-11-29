@@ -89,16 +89,17 @@ pub(super) async fn run_loop(runtime: Runtime) -> Result<(), RouterError> {
     }
     let mut last_rejections = (0, 0, 0);
     let mut next_limit_log_ms = 0;
+    let mut address_scan = tokio::task::JoinSet::new();
     let mut next_address_scan_ms = 0;
     let mut ticker = tokio::time::interval(Duration::from_millis(100));
-    let mut status = RouterStatus {
-        sequence_number: engine.sequence_number(),
-        metric: effective_metric_name(&interface_policies, &metric),
-        interfaces: sorted_interface_names(&sockets),
-        interface_details: interface_status(&sockets, &interface_policies, &default_policy),
-        ..RouterStatus::default()
-    };
+    let mut status = RouterStatus::default();
+    let mut observed_sequence = sequence_number;
     loop {
+        let current = engine.sequence_number();
+        if current != observed_sequence {
+            sequence_store.sequence_changed(current);
+            observed_sequence = current;
+        }
         tokio::select! {
             changed = shutdown.changed() => if changed.is_err() || *shutdown.borrow() {
                 // Babel updates outlive an abruptly disappearing speaker until
@@ -109,40 +110,47 @@ pub(super) async fn run_loop(runtime: Runtime) -> Result<(), RouterError> {
                 // and the process cannot rely on a later periodic update.
                 commands.close();
                 let cleanup = async {
-                let retain = retaining.load(Ordering::Acquire);
-                if !retain {
-                let actions = engine.handle(Event::ReplaceOrigins {
-                    origins: BTreeMap::new(),
-                    now_ms: now(),
-                });
-                let retractions = actions.iter()
-                    .filter(|action| matches!(action, Action::Send { .. }))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                apply_actions(&outbound, &export_updates, actions);
-                for _ in 0..2 {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    apply_actions(&outbound, &export_updates, retractions.clone());
-                }
-                }
-                let empty = RouteSnapshot {
-                    generation: status.route_generation.wrapping_add(1),
-                    routes: vec![],
-                    unreachable: vec![],
-                };
-                // Give the final repeat time to leave the bounded output scheduler.
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                let checkpoint = checkpoint_sequence_number(&sequence_store, engine.sequence_number()).await;
-                if let Some(worker) = export_worker.as_mut() { worker.join().await?; }
-                let exported = if retain { exporter.retain().await } else { exporter.shutdown(empty.clone()).await }
-                    .map_err(|error| RouterError::Cleanup(error.to_string()));
-                route_updates.send_replace(empty);
-                for stop in interface_stops.values() { let _ = stop.send(true); }
-                for group in workers.values_mut() {
-                    for worker in group { worker.join().await?; }
-                }
-                exported?;
-                checkpoint
+                    let retain = retaining.load(Ordering::Acquire);
+                    let retractions = if retain {
+                        Vec::new()
+                    } else {
+                        let actions = engine.handle(Event::ReplaceOrigins {
+                            origins: BTreeMap::new(),
+                            now_ms: now(),
+                        });
+                        let retractions = actions.iter()
+                            .filter(|action| matches!(action, Action::Send { .. }))
+                            .cloned().collect();
+                        apply_actions(&outbound, &export_updates, actions);
+                        retractions
+                    };
+                    let network_cleanup = async {
+                        if !retractions.is_empty() {
+                            for _ in 0..2 {
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                                apply_actions(&outbound, &export_updates, retractions.clone());
+                            }
+                            // Give the final repeat time to leave the output scheduler.
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        let empty = RouteSnapshot {
+                            generation: status.route_generation.wrapping_add(1),
+                            routes: vec![],
+                            unreachable: vec![],
+                        };
+                        if let Some(worker) = export_worker.as_mut() { worker.join().await?; }
+                        let exported = if retain { exporter.retain().await } else { exporter.shutdown(empty.clone()).await }
+                            .map_err(|error| RouterError::Cleanup(error.to_string()));
+                        route_updates.send_replace(empty);
+                        for stop in interface_stops.values() { let _ = stop.send(true); }
+                        for group in workers.values_mut() {
+                            for worker in group { worker.join().await?; }
+                        }
+                        exported
+                    };
+                    let (network, checkpoint) = tokio::join!(network_cleanup,
+                        checkpoint_sequence_number(&sequence_store, engine.sequence_number()));
+                    network.and(checkpoint)
                 };
                 return tokio::time::timeout(shutdown_timeout, cleanup).await
                     .map_err(|_| RouterError::ShutdownTimeout)?;
@@ -152,21 +160,10 @@ pub(super) async fn run_loop(runtime: Runtime) -> Result<(), RouterError> {
                     if let Some(worker) = export_worker.as_mut() { worker.join().await?; }
                     return Err(RouterError::Task("export worker stopped unexpectedly".into()));
                 }
-                if now() >= next_address_scan_ms {
+                if now() >= next_address_scan_ms && address_scan.is_empty() && !sockets.is_empty() {
                     next_address_scan_ms = now().saturating_add(2_000);
-                    for (name, socket) in &sockets {
-                        match crate::transport::interface_addresses(name) {
-                            Ok(addresses) => {
-                                let changed = *socket.addresses.read().expect("address lock") != addresses;
-                                if changed {
-                                    *socket.addresses.write().expect("address lock") = addresses.clone();
-                                    apply_actions_with_status(&outbound, &export_updates, &route_updates, &mut status,
-                                        engine.handle(Event::InterfaceAddressesChanged { interface: name.clone(), local_addresses: addresses, now_ms: now() }));
-                                }
-                            }
-                            Err(error) => debug!(interface = %name, %error, "could not refresh interface addresses"),
-                        }
-                    }
+                    let interfaces = sockets.iter().map(|(name, socket)| (name.clone(), Arc::downgrade(socket))).collect();
+                    address_scan.spawn_blocking(move || refresh_addresses(interfaces));
                 }
                 for (interface, queue) in &outbound { queue.log_losses(interface); }
                 let resources = engine.resource_status();
@@ -177,9 +174,19 @@ pub(super) async fn run_loop(runtime: Runtime) -> Result<(), RouterError> {
                     next_limit_log_ms = now().saturating_add(30_000);
                 }
                 apply_actions_with_status(&outbound, &export_updates, &route_updates, &mut status, engine.handle(Event::Tick { now_ms: now() }));
-                status.neighbours = engine.neighbour_count();
-                status.neighbour_details = engine.neighbour_status(now());
-                update_output_status(&mut status, &output_counters);
+            },
+            Some(result) = address_scan.join_next(), if !address_scan.is_empty() => match result {
+                Ok(Ok(updates)) => for (interface, scanned, addresses) in updates {
+                    let Some(socket) = sockets.get(&interface) else { continue };
+                    if !scanned.ptr_eq(&Arc::downgrade(socket)) { continue; }
+                    if *socket.addresses.read().expect("address lock") != addresses {
+                        *socket.addresses.write().expect("address lock") = addresses.clone();
+                        apply_actions_with_status(&outbound, &export_updates, &route_updates, &mut status,
+                            engine.handle(Event::InterfaceAddressesChanged { interface, local_addresses: addresses, now_ms: now() }));
+                    }
+                },
+                Ok(Err(error)) => debug!(%error, "could not refresh interface addresses"),
+                Err(error) => warn!(%error, "interface address scan task failed"),
             },
             Some(item) = received.recv() => match item {
                 Received::Packet { _permit, interface, socket: received_socket, source, bytes, received_timestamp_us } => {
@@ -192,8 +199,6 @@ pub(super) async fn run_loop(runtime: Runtime) -> Result<(), RouterError> {
                     match decode_packet(&bytes, DecodeContext { source }) {
                         Ok(packet) => {
                             apply_actions_with_status(&outbound, &export_updates, &route_updates, &mut status, engine.handle(Event::PacketReceivedWithTimestamp { interface, source, packet, now_ms: now(), received_timestamp_us }));
-                            status.neighbours = engine.neighbour_count();
-                            status.neighbour_details = engine.neighbour_status(now());
                         },
                         Err(error) => debug!(%error, "ignored invalid Babel packet"),
                     }
@@ -211,11 +216,6 @@ pub(super) async fn run_loop(runtime: Runtime) -> Result<(), RouterError> {
                         }
                         interface_policies.remove(&interface);
                         apply_actions_with_status(&outbound, &export_updates, &route_updates, &mut status, engine.handle(Event::InterfaceDown { interface, now_ms: now() }));
-                        status.interfaces = sorted_interface_names(&sockets);
-                        status.metric = effective_metric_name(&interface_policies, &metric);
-                        status.interface_details = interface_status(&sockets, &interface_policies, &default_policy);
-                        status.neighbours = engine.neighbour_count();
-                        status.neighbour_details = engine.neighbour_status(now());
                     }
                 }
             },
@@ -274,9 +274,6 @@ pub(super) async fn run_loop(runtime: Runtime) -> Result<(), RouterError> {
                                     .flat_map(|socket| socket.addresses.read().expect("address lock").clone())
                                     .collect();
                                 apply_actions_with_status(&outbound, &export_updates, &route_updates, &mut status, engine.handle(Event::InterfaceUpWithPolicy { interface, local_addresses, policy, now_ms: now() }));
-                                status.interfaces = sorted_interface_names(&sockets);
-                                status.metric = effective_metric_name(&interface_policies, &metric);
-                                status.interface_details = interface_status(&sockets, &interface_policies, &default_policy);
                                 Ok(())
                             }
                             Err(source) => Err(RouterError::OpenInterface { interface, source }),
@@ -301,8 +298,6 @@ pub(super) async fn run_loop(runtime: Runtime) -> Result<(), RouterError> {
                             }),
                         );
                         interface_policies.insert(interface, policy);
-                        status.metric = effective_metric_name(&interface_policies, &metric);
-                        status.interface_details = interface_status(&sockets, &interface_policies, &default_policy);
                         Ok(())
                     } else {
                         Err(RouterError::InterfaceNotFound(interface))
@@ -318,9 +313,6 @@ pub(super) async fn run_loop(runtime: Runtime) -> Result<(), RouterError> {
                         }
                         interface_policies.remove(&interface);
                         apply_actions_with_status(&outbound, &export_updates, &route_updates, &mut status, engine.handle(Event::InterfaceDown { interface, now_ms: now() }));
-                        status.interfaces = sorted_interface_names(&sockets);
-                        status.metric = effective_metric_name(&interface_policies, &metric);
-                        status.interface_details = interface_status(&sockets, &interface_policies, &default_policy);
                         Ok(())
                     } else {
                         Err(RouterError::InterfaceNotFound(interface))
@@ -328,6 +320,8 @@ pub(super) async fn run_loop(runtime: Runtime) -> Result<(), RouterError> {
                     let _ = reply.send(result);
                 }
                 Command::Status(reply) => {
+                    status.interfaces = sorted_interface_names(&sockets);
+                    status.metric = effective_metric_name(&interface_policies, &metric);
                     status.neighbours = engine.neighbour_count();
                     status.neighbour_details = engine.neighbour_status(now());
                     status.interface_details = interface_status(&sockets, &interface_policies, &default_policy);
@@ -344,6 +338,29 @@ pub(super) async fn run_loop(runtime: Runtime) -> Result<(), RouterError> {
             }
         }
     }
+}
+
+type ScannedInterface = (
+    String,
+    std::sync::Weak<InterfaceSocket>,
+    Vec<std::net::IpAddr>,
+);
+
+fn refresh_addresses(
+    interfaces: Vec<(String, std::sync::Weak<InterfaceSocket>)>,
+) -> std::io::Result<Vec<ScannedInterface>> {
+    let mut addresses =
+        crate::transport::interface_addresses(interfaces.iter().map(|(name, _)| name.as_str()))?;
+    Ok(interfaces
+        .iter()
+        .map(|(name, socket)| {
+            (
+                name.clone(),
+                socket.clone(),
+                addresses.remove(name.as_str()).unwrap_or_default(),
+            )
+        })
+        .collect())
 }
 
 pub(super) fn sorted_interface_names(

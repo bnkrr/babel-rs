@@ -22,7 +22,7 @@ path = "src/main.rs"
 async-trait.workspace = true
 babel-protocol.workspace = true
 babel-router.workspace = true
-clap.workspace = true
+clap = { workspace = true, features = ["env"] }
 futures.workspace = true
 ipnet.workspace = true
 libc.workspace = true

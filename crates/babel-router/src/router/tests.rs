@@ -541,6 +541,7 @@ impl SequenceStore for TestSequenceStore {
 
 #[derive(Clone, Default)]
 struct CleanupExporter {
+    cleaned: Arc<tokio::sync::Notify>,
     cleanups: Arc<AtomicU64>,
 }
 
@@ -560,6 +561,7 @@ impl RouteExporter for CleanupExporter {
         assert!(snapshot.routes.is_empty());
         assert!(snapshot.unreachable.is_empty());
         self.cleanups.fetch_add(1, Ordering::SeqCst);
+        self.cleaned.notify_one();
         Ok(())
     }
 }
@@ -643,6 +645,13 @@ async fn pending_sequence_checkpoint_times_out_and_continues_shutdown_cleanup() 
     handle.status().await.unwrap();
     let started = Instant::now();
     handle.shutdown();
+    // With no packets to retract, the exporter must finish while the checkpoint
+    // is still pending, with no 100 ms retransmission timer to advance.
+    tokio::time::timeout(Duration::from_millis(50), exporter.cleaned.notified())
+        .await
+        .unwrap();
+    assert_eq!(exporter.cleanups.load(Ordering::SeqCst), 1);
+    assert_eq!(started.elapsed(), Duration::ZERO);
     let error = tokio::time::timeout(Duration::from_secs(2), router.run())
         .await
         .unwrap()

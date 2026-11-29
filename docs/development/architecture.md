@@ -78,16 +78,15 @@ forwarding, host-policy integration, and non-atomic reconciliation limits.
 
 ## Persistence and failure
 
-The daemon stores a stable Router-ID and consumes an orderly sequence checkpoint
-before advertising. Durable writes use file fsync, atomic rename, and parent
-fsync. A matching checkpoint starts at its sequence plus one; without it, the
-daemon uses a random sequence. Version 1 and legacy identity files migrate to
-the current format. Running sequence changes stay in memory.
+The daemon stores a stable Router-ID and a restart sequence. A serial writer
+reserves blocks of 32 with a file fsync, atomic rename, and parent fsync.
+Routing continues while reservations are pending. If the writer lags past a
+block boundary, a crash can leave peers ahead of the restart sequence.
+[Configuration](../guide/configuration.md#router-identity-and-restart-state)
+describes startup, wraparound, and migration from older state files.
 
-Default orderly shutdown retracts origins, attempts a checkpoint, waits for export work,
-and removes owned routes/rules within one deadline. A dedicated daemon checkpoint
-thread prevents stalled filesystem I/O from blocking Tokio runtime destruction;
-it retains protocol ownership until completion or process exit. A stopping latch
+Orderly shutdown saves the exact next sequence alongside retractions and FIB
+cleanup. The writer retains protocol ownership until completion or process exit. A stopping latch
 prevents periodic reconciliation from restoring routes during cleanup. Recovery
 journal writes use a separate serial thread so stalled fsync cannot block status
 queries or extend daemon shutdown beyond its deadline.

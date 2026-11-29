@@ -60,17 +60,16 @@ pub trait RouteExporter: Send + Sync + 'static {
     }
 }
 
-/// Best-effort checkpoint of the local sequence number on orderly shutdown.
-///
-/// The router calls this once after withdrawing its origins, never for runtime
-/// sequence changes. Errors are logged and a pending future is dropped after
-/// one second so route cleanup can continue. Errors/timeouts are returned after
-/// exporter cleanup as `RouterError::SequenceStore`. Implementations must yield while
-/// waiting for I/O; dropping this future does not stop detached tasks or an
-/// already running blocking operation. Applications own their runtime shutdown
-/// policy for any such work.
+/// Local sequence progress and the final orderly checkpoint. Runtime notifications
+/// must return immediately. The final checkpoint runs alongside network cleanup,
+/// with a one-second limit inside the total shutdown budget. Dropping its future
+/// does not cancel detached I/O. A failed checkpoint is reported after cleanup.
 #[async_trait]
 pub trait SequenceStore: Send + Sync + 'static {
+    /// Latest sequence after an engine event. Intermediate values may coalesce.
+    /// Queue any storage I/O outside the routing event loop.
+    fn sequence_changed(&self, _sequence_number: u16) {}
+
     async fn persist(
         &self,
         sequence_number: u16,

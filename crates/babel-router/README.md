@@ -53,8 +53,8 @@ generations. Reconciliation must be idempotent, yield during I/O, and tolerate
 cancellation. The runtime waits for in-flight reconciliation before final
 cleanup, within a configurable budget of five seconds by default.
 
-The host owns stable identity and initial sequence state. `SequenceStore` saves
-an orderly-exit checkpoint, not crash-safe runtime state. Do not repeatedly
+The host owns stable identity and initial sequence state. `SequenceStore` can observe
+sequence advances without blocking and saves an orderly-exit checkpoint. Do not repeatedly
 reuse the default zero sequence for a persistent identity. The packaged
 `embedded` example demonstrates checkpoint consumption and restart policy;
 abrupt restarts can still require minute-scale convergence.

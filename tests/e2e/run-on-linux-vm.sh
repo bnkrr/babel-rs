@@ -27,7 +27,7 @@ if [[ ${1:-all} == all || ${1:-all} == route-policy ]]; then
   "${cargo_bin}" build --locked --release --package babel-router --example route_policy
   test_assets+=("${target_dir}/release/examples/route_policy")
 fi
-if [[ ${1:-all} == all || ${1:-all} == shutdown-recovery ]]; then
+if [[ ${1:-all} == all || ${1:-all} == shutdown-recovery || ${1:-all} == state-restart ]]; then
   fixture_dir="${repo_root}/.local/experiments/shutdown-recovery"
   mkdir -p "${fixture_dir}"
   "${CC:-cc}" -shared -fPIC -Wall -Wextra -Werror -O2 \
@@ -61,7 +61,7 @@ scp "${ssh_args[@]}" \
   "${ssh_host}:${remote_root}/"
 case ${1:-all} in
   all)
-    remote_tests="'${remote_root}/netns-babeld.sh' '${remote_root}/babel-rs' && '${remote_root}/netns-bird.sh' '${remote_root}/babel-rs' && '${remote_root}/netns-three-node.sh' '${remote_root}/babel-rs' && '${remote_root}/netns-rtt.sh' '${remote_root}/babel-rs' && '${remote_root}/netns-rtt-multipath.sh' '${remote_root}/babel-rs' && '${remote_root}/netns-lifecycle.sh' '${remote_root}/babel-rs' && '${remote_root}/netns-mtu-output.sh' '${remote_root}/babel-rs' && python3 '${remote_root}/netns-capacity.py' '${remote_root}/babel-rs' && python3 '${remote_root}/netns-state-restart.py' '${remote_root}/babel-rs' && python3 '${remote_root}/netns-shutdown-recovery.py' '${remote_root}/babel-rs' '${remote_root}/netlink-stall.so'"
+    remote_tests="'${remote_root}/netns-babeld.sh' '${remote_root}/babel-rs' && '${remote_root}/netns-bird.sh' '${remote_root}/babel-rs' && '${remote_root}/netns-three-node.sh' '${remote_root}/babel-rs' && '${remote_root}/netns-rtt.sh' '${remote_root}/babel-rs' && '${remote_root}/netns-rtt-multipath.sh' '${remote_root}/babel-rs' && '${remote_root}/netns-lifecycle.sh' '${remote_root}/babel-rs' && '${remote_root}/netns-mtu-output.sh' '${remote_root}/babel-rs' && python3 '${remote_root}/netns-capacity.py' '${remote_root}/babel-rs' && python3 '${remote_root}/netns-state-restart.py' '${remote_root}/babel-rs' '${remote_root}/netlink-stall.so' && python3 '${remote_root}/netns-shutdown-recovery.py' '${remote_root}/babel-rs' '${remote_root}/netlink-stall.so'"
     remote_tests+=" && python3 '${remote_root}/netns-fib-recovery.py' '${remote_root}/babel-rs'"
     remote_tests+=" && python3 '${remote_root}/netns-rfc-boundaries.py' '${remote_root}/babel-rs'"
     remote_tests+=" && python3 '${remote_root}/netns-route-policy.py' '${remote_root}/babel-rs' '${remote_root}/route_policy'"
@@ -103,7 +103,7 @@ case ${1:-all} in
     remote_tests="python3 '${remote_root}/netns-shutdown-recovery.py' '${remote_root}/babel-rs' '${remote_root}/netlink-stall.so'"
     ;;
   state-restart)
-    remote_tests="python3 '${remote_root}/netns-state-restart.py' '${remote_root}/babel-rs'"
+    remote_tests="python3 '${remote_root}/netns-state-restart.py' '${remote_root}/babel-rs' '${remote_root}/netlink-stall.so'"
     ;;
   capacity)
     remote_tests="python3 '${remote_root}/netns-capacity.py' '${remote_root}/babel-rs'"

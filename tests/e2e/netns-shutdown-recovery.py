@@ -181,8 +181,10 @@ source = "2001:db8:11::/48"
                 ("reloaded-control-shutdown-netlink-stall", 700, True, False),
             ):
                 write_config()
+                state.write_text('version = 3\nrouter_id = "1234567812345678"\nresume_seqno = 100\n')
                 proc, log = start(label, stall_fsync=block_fsync)
                 assert ready(proc)["shutdown_timeout_ms"] == 5000
+                wait_for(lambda: "resume_seqno = 128" in state.read_text(), "startup reservation")
                 if use_control:
                     write_config(timeout_ms=timeout_ms)
                     command("reload")
@@ -216,9 +218,9 @@ source = "2001:db8:11::/48"
                 assert owned() == leftovers, "unexpected removal with netlink unavailable"
                 if block_fsync:
                     assert fsync_hit.exists(), "checkpoint did not consume part of the total budget"
-                    assert "sequence_number" not in state.read_text()
+                    assert "resume_seqno = 128" in state.read_text()
                 else:
-                    assert "sequence_number" in state.read_text()
+                    assert "resume_seqno = 101" in state.read_text()
                 restart_and_check()
                 result = {"scenario": label, "timeout_ms": timeout_ms,
                           "seconds": round(elapsed, 3), "restart_cleanup": "PASS"}

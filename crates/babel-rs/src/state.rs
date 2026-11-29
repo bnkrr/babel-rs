@@ -1,8 +1,9 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use babel_protocol::RouterId;
@@ -10,7 +11,8 @@ use babel_router::SequenceStore;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-const STATE_VERSION: u8 = 2;
+const STATE_VERSION: u8 = 3;
+const BLOCK_SIZE: u16 = 32;
 static TEMPORARY_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug)]
@@ -22,11 +24,26 @@ pub struct LoadedState {
 
 #[derive(Clone, Debug)]
 pub struct StateStore {
-    path: PathBuf,
-    router_id: RouterId,
-    // A timed-out checkpoint may still finish on its dedicated thread. Retain
-    // daemon ownership until it finishes or the process exits.
-    ownership: Option<Arc<crate::ownership::ProtocolOwnership>>,
+    sender: mpsc::Sender<WriteRequest>,
+    pending: Arc<Reservation>,
+}
+
+#[derive(Debug)]
+struct Reservation {
+    resume: AtomicU16,
+    queued: AtomicBool,
+}
+
+#[derive(Debug)]
+enum WriteRequest {
+    Reserve,
+    Final(u16, tokio::sync::oneshot::Sender<Result<(), StateError>>),
+}
+
+// One number before the boundary, ask the writer to reserve the next block.
+// This also covers a clean restart on the last number of a block.
+fn next_resume(seqno: u16) -> u16 {
+    (seqno.wrapping_add(1) | (BLOCK_SIZE - 1)).wrapping_add(1)
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -36,6 +53,8 @@ struct DiskState {
     router_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     sequence_number: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resume_seqno: Option<u16>,
 }
 
 #[derive(Debug, Error)]
@@ -44,8 +63,8 @@ pub enum StateError {
     InvalidRouterId,
     #[error("unsupported state version {0}")]
     UnsupportedVersion(u8),
-    #[error("version 1 state is missing its sequence number")]
-    MissingSequenceNumber,
+    #[error("sequence fields do not match state version {0}")]
+    InvalidSequenceFields(u8),
     #[error("invalid state: {0}")]
     InvalidState(#[from] toml::de::Error),
     #[error("encode state: {0}")]
@@ -54,7 +73,11 @@ pub enum StateError {
     Io(#[from] std::io::Error),
 }
 
-pub fn load_or_create(explicit: Option<&str>, path: &Path) -> Result<LoadedState, StateError> {
+pub fn load_or_create(
+    explicit: Option<&str>,
+    path: &Path,
+    ownership: Option<Arc<crate::ownership::ProtocolOwnership>>,
+) -> Result<LoadedState, StateError> {
     let configured_id = explicit.map(parse_router_id).transpose()?;
     let existing = match fs::read_to_string(path) {
         Ok(value) => Some(parse_disk_state(&value)?),
@@ -67,14 +90,36 @@ pub fn load_or_create(explicit: Option<&str>, path: &Path) -> Result<LoadedState
     };
     let sequence_number =
         initial_sequence_number(router_id, existing.as_ref(), random_sequence_number)?;
-    let store = StateStore {
-        path: path.to_owned(),
-        router_id,
-        ownership: None,
-    };
-    // Consume any saved sequence before advertising. A crash must leave only
-    // the stable identity, not a checkpoint from a previous orderly shutdown.
-    store.write_state(None)?;
+    let resume = next_resume(sequence_number);
+    let path = path.to_owned();
+    // A newly generated identity has no other durable source. Once the ID is
+    // known, even startup reservation I/O can run alongside routing.
+    let new_identity = configured_id.is_none() && existing.is_none();
+    if new_identity {
+        write_state(&path, router_id, resume)?;
+    }
+    let pending = Arc::new(Reservation {
+        resume: AtomicU16::new(resume),
+        queued: AtomicBool::new(false),
+    });
+    let (sender, receiver) = mpsc::channel();
+    let worker_pending = pending.clone();
+    std::thread::Builder::new()
+        .name("babel-checkpoint".into())
+        .spawn(move || {
+            // An outstanding write may outlive the bounded shutdown wait.
+            let _ownership = ownership;
+            run_writer(
+                receiver,
+                &worker_pending,
+                new_identity.then_some(resume),
+                |value| write_state(&path, router_id, value),
+            );
+        })?;
+    let store = StateStore { sender, pending };
+    if !new_identity {
+        store.notify();
+    }
     Ok(LoadedState {
         router_id,
         sequence_number,
@@ -82,40 +127,104 @@ pub fn load_or_create(explicit: Option<&str>, path: &Path) -> Result<LoadedState
     })
 }
 
-impl StateStore {
-    pub fn with_ownership(mut self, ownership: Arc<crate::ownership::ProtocolOwnership>) -> Self {
-        self.ownership = Some(ownership);
-        self
-    }
+fn write_state(path: &Path, router_id: RouterId, resume_seqno: u16) -> Result<(), StateError> {
+    let state = DiskState {
+        version: STATE_VERSION,
+        router_id: format_router_id(router_id),
+        sequence_number: None,
+        resume_seqno: Some(resume_seqno),
+    };
+    write_atomic(path, &toml::to_string(&state)?)?;
+    Ok(())
+}
 
-    fn write_state(&self, sequence_number: Option<u16>) -> Result<(), StateError> {
-        let state = DiskState {
-            version: STATE_VERSION,
-            router_id: format_router_id(self.router_id),
-            sequence_number,
+fn run_writer(
+    receiver: mpsc::Receiver<WriteRequest>,
+    pending: &Reservation,
+    mut saved: Option<u16>,
+    mut write: impl FnMut(u16) -> Result<(), StateError>,
+) {
+    let mut retry_at: Option<Instant> = None;
+    loop {
+        let message = match retry_at {
+            Some(deadline) => {
+                match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(message) => message,
+                    Err(mpsc::RecvTimeoutError::Timeout) => WriteRequest::Reserve,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            }
+            None => match receiver.recv() {
+                Ok(message) => message,
+                Err(_) => return,
+            },
         };
-        write_atomic(&self.path, &toml::to_string(&state)?)?;
-        Ok(())
+        let value = match message {
+            WriteRequest::Final(value, answer) => {
+                // No more sequence updates follow the orderly checkpoint.
+                let result = if saved == Some(value) {
+                    Ok(())
+                } else {
+                    write(value)
+                };
+                let _ = answer.send(result);
+                return;
+            }
+            WriteRequest::Reserve => {
+                pending.queued.store(false, Ordering::SeqCst);
+                if retry_at.is_some_and(|deadline| Instant::now() < deadline) {
+                    continue;
+                }
+                pending.resume.load(Ordering::SeqCst)
+            }
+        };
+        if saved == Some(value) {
+            retry_at = None;
+            continue;
+        }
+        match write(value) {
+            Ok(()) => {
+                saved = Some(value);
+                retry_at = None;
+            }
+            Err(error) => {
+                // A failed parent fsync can follow a successful rename.
+                saved = None;
+                if retry_at.is_none() {
+                    tracing::warn!(%error, "sequence reservation failed; routing continues, retrying in background");
+                }
+                retry_at = Some(Instant::now() + Duration::from_secs(5));
+            }
+        }
+    }
+}
+
+impl StateStore {
+    fn notify(&self) {
+        if !self.pending.queued.swap(true, Ordering::SeqCst) {
+            let _ = self.sender.send(WriteRequest::Reserve);
+        }
     }
 }
 
 #[async_trait]
 impl SequenceStore for StateStore {
+    fn sequence_changed(&self, sequence_number: u16) {
+        let resume = next_resume(sequence_number);
+        if self.pending.resume.swap(resume, Ordering::SeqCst) != resume {
+            self.notify();
+        }
+    }
+
     async fn persist(
         &self,
         sequence_number: u16,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let store = self.clone();
         let (send, receive) = tokio::sync::oneshot::channel();
-        // This runs only once, at orderly shutdown. Unlike Tokio's blocking
-        // pool, a dedicated, unjoined thread does not hold runtime destruction
-        // open if the filesystem stalls beyond the router's checkpoint timeout.
-        std::thread::Builder::new()
-            .name("babel-checkpoint".into())
-            .spawn(move || {
-                let _ = send.send(store.write_state(Some(sequence_number)));
-            })?;
-        receive.await?.map_err(|error| Box::new(error) as _)
+        self.sender
+            .send(WriteRequest::Final(sequence_number.wrapping_add(1), send))?;
+        receive.await??;
+        Ok(())
     }
 }
 
@@ -124,24 +233,28 @@ fn parse_disk_state(value: &str) -> Result<LoadedDiskState, StateError> {
     if !value.contains('=') {
         return Ok(LoadedDiskState {
             router_id: parse_router_id(value.trim())?,
-            sequence_number: None,
+            resume_seqno: None,
         });
     }
     let state: DiskState = toml::from_str(value)?;
-    match state.version {
-        1 if state.sequence_number.is_none() => return Err(StateError::MissingSequenceNumber),
-        1 | STATE_VERSION => {}
-        version => return Err(StateError::UnsupportedVersion(version)),
-    }
+    let resume_seqno = match (state.version, state.sequence_number, state.resume_seqno) {
+        (1 | 2, Some(last), None) => Some(last.wrapping_add(1)),
+        (2, None, None) => None,
+        (STATE_VERSION, None, Some(resume)) => Some(resume),
+        (version @ 1..=STATE_VERSION, _, _) => {
+            return Err(StateError::InvalidSequenceFields(version));
+        }
+        (version, _, _) => return Err(StateError::UnsupportedVersion(version)),
+    };
     Ok(LoadedDiskState {
         router_id: parse_router_id(&state.router_id)?,
-        sequence_number: state.sequence_number,
+        resume_seqno,
     })
 }
 
 struct LoadedDiskState {
     router_id: RouterId,
-    sequence_number: Option<u16>,
+    resume_seqno: Option<u16>,
 }
 
 fn initial_sequence_number(
@@ -151,9 +264,9 @@ fn initial_sequence_number(
 ) -> Result<u16, StateError> {
     match existing
         .filter(|state| state.router_id == router_id)
-        .and_then(|state| state.sequence_number)
+        .and_then(|state| state.resume_seqno)
     {
-        Some(sequence_number) => Ok(sequence_number.wrapping_add(1)),
+        Some(sequence_number) => Ok(sequence_number),
         None => random(),
     }
 }
@@ -267,93 +380,98 @@ mod tests {
         );
     }
 
+    fn reserved(path: &Path, expected: u16) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if fs::read_to_string(path)
+                .ok()
+                .and_then(|s| toml::from_str::<DiskState>(&s).ok())
+                .is_some_and(|state| {
+                    state.version == STATE_VERSION && state.resume_seqno == Some(expected)
+                })
+            {
+                return;
+            }
+            assert!(Instant::now() < deadline, "reservation {expected} missing");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     #[tokio::test]
-    async fn restart_consumes_checkpoint_and_retains_identity() {
+    async fn upgrades_checkpoints_reserves_across_wrap_and_restarts() {
         let directory = TestDirectory::new();
         let path = directory.state_path();
-        let first = load_or_create(Some("01:02:03:04:05:06:07:08"), &path).unwrap();
-        assert_eq!(on_disk(&path).sequence_number, None);
-        first.store.persist(400).await.unwrap();
-        assert_eq!(on_disk(&path).sequence_number, Some(400));
-        let second = load_or_create(None, &path).unwrap();
-        assert_eq!(second.router_id, first.router_id);
-        assert_eq!(second.sequence_number, 401);
-        assert_eq!(on_disk(&path).version, STATE_VERSION);
-        assert_eq!(on_disk(&path).sequence_number, None);
-
-        // Simulate an unclean exit: no final persist, only identity remains.
-        let third = load_or_create(None, &path).unwrap();
-        assert_eq!(third.router_id, first.router_id);
-        assert_eq!(on_disk(&path).sequence_number, None);
-        assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 1);
+        for version in [1, 2] {
+            fs::write(&path, format!("version = {version}\nrouter_id = \"0102030405060708\"\nsequence_number = 65532\n")).unwrap();
+            let loaded = load_or_create(None, &path, None).unwrap();
+            assert_eq!(loaded.sequence_number, 65533);
+            reserved(&path, 0);
+            loaded.store.sequence_changed(65535);
+            reserved(&path, 32);
+            loaded.store.sequence_changed(0);
+            loaded.store.persist(0).await.unwrap();
+            assert_eq!(on_disk(&path).resume_seqno, Some(1));
+            for (start, resume) in [(1, 32), (32, 64), (64, 96)] {
+                let next = load_or_create(None, &path, None).unwrap();
+                assert_eq!(next.sequence_number, start);
+                reserved(&path, resume);
+            }
+        }
     }
 
     #[test]
-    fn checkpoints_are_used_only_for_the_same_identity_and_wrap() {
+    fn identity_only_and_changed_identity_use_fresh_sequence() {
         let id = parse_router_id("0102030405060708").unwrap();
-        let other_id = parse_router_id("0807060504030201").unwrap();
+        let other = parse_router_id("0807060504030201").unwrap();
+        for text in [
+            "0102030405060708",
+            "version = 2\nrouter_id = \"0102030405060708\"",
+        ] {
+            let saved = parse_disk_state(text).unwrap();
+            assert_eq!(
+                initial_sequence_number(id, Some(&saved), || Ok(42)).unwrap(),
+                42
+            );
+        }
         let saved = LoadedDiskState {
-            router_id: id,
-            sequence_number: Some(u16::MAX),
+            router_id: other,
+            resume_seqno: Some(123),
         };
         assert_eq!(
-            initial_sequence_number(id, Some(&saved), || panic!("unexpected RNG")).unwrap(),
-            0
-        );
-        assert_eq!(
-            initial_sequence_number(other_id, Some(&saved), || Ok(900)).unwrap(),
-            900
-        );
-        assert_eq!(initial_sequence_number(id, None, || Ok(901)).unwrap(), 901);
-        let identity_only = LoadedDiskState {
-            router_id: id,
-            sequence_number: None,
-        };
-        assert_eq!(
-            initial_sequence_number(id, Some(&identity_only), || Ok(902)).unwrap(),
-            902
+            initial_sequence_number(id, Some(&saved), || Ok(42)).unwrap(),
+            42
         );
     }
 
     #[test]
-    fn migrates_v1_checkpoint_and_legacy_identity() {
-        let directory = TestDirectory::new();
-        let path = directory.state_path();
-        fs::write(
-            &path,
-            "version = 1\nrouter_id = \"0102030405060708\"\nsequence_number = 65535\n",
-        )
-        .unwrap();
-        let loaded = load_or_create(None, &path).unwrap();
-        assert_eq!(loaded.sequence_number, 0);
-        assert_eq!(on_disk(&path).version, 2);
-        assert_eq!(on_disk(&path).sequence_number, None);
-
-        fs::write(&path, "01:02:03:04:05:06:07:08\n").unwrap();
-        let legacy = parse_disk_state(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(legacy.sequence_number, None);
-        let migrated = load_or_create(None, &path).unwrap();
-        assert_eq!(migrated.router_id, loaded.router_id);
-        assert_eq!(on_disk(&path).version, 2);
-        assert_eq!(on_disk(&path).sequence_number, None);
-    }
-
-    #[test]
-    fn explicit_identity_replaces_stored_identity() {
-        let directory = TestDirectory::new();
-        let path = directory.state_path();
-        fs::write(
-            &path,
-            "version = 2\nrouter_id = \"0102030405060708\"\nsequence_number = 100\n",
-        )
-        .unwrap();
-        let loaded = load_or_create(Some("0807060504030201"), &path).unwrap();
-        assert_eq!(
-            loaded.router_id,
-            parse_router_id("0807060504030201").unwrap()
-        );
-        assert_eq!(on_disk(&path).router_id, "0807060504030201");
-        assert_eq!(on_disk(&path).sequence_number, None);
+    fn failed_reservations_retry_the_latest_block_without_another_sequence_change() {
+        let (sender, receiver) = mpsc::channel();
+        let (attempt, observed) = mpsc::channel();
+        let store = StateStore {
+            sender,
+            pending: Arc::new(Reservation {
+                resume: AtomicU16::new(32),
+                queued: AtomicBool::new(false),
+            }),
+        };
+        let pending = store.pending.clone();
+        let writer = std::thread::spawn(move || {
+            let mut first = true;
+            run_writer(receiver, &pending, None, |value| {
+                attempt.send(value).unwrap();
+                if std::mem::take(&mut first) {
+                    return Err(std::io::Error::other("disk full").into());
+                }
+                Ok(())
+            });
+        });
+        store.notify();
+        assert_eq!(observed.recv_timeout(Duration::from_secs(2)).unwrap(), 32);
+        store.sequence_changed(63);
+        store.sequence_changed(95);
+        assert_eq!(observed.recv_timeout(Duration::from_secs(8)).unwrap(), 128);
+        drop(store);
+        writer.join().unwrap();
     }
 
     #[test]
@@ -363,12 +481,14 @@ mod tests {
         for value in [
             "version = 1\nrouter_id = \"0102030405060708\"\n",
             "version = 3\nrouter_id = \"0102030405060708\"\n",
+            "version = 3\nrouter_id = \"0102030405060708\"\nresume_seqno = 32\nsequence_number = 2\n",
+            "version = 4\nrouter_id = \"0102030405060708\"\nresume_seqno = 32\n",
             "version = 2\nrouter_id = \"0102030405060708\"\nsequence_number = 65536\n",
             "version = 2\nrouter_id = \"0102030405060708\"\nunknown = 1\n",
             "version = 2\nrouter_id = \"invalid\"\n",
         ] {
             fs::write(&path, value).unwrap();
-            assert!(load_or_create(None, &path).is_err());
+            assert!(load_or_create(None, &path, None).is_err());
             assert_eq!(fs::read_to_string(&path).unwrap(), value);
         }
     }
@@ -381,6 +501,6 @@ mod tests {
         fs::create_dir(&path).unwrap();
         assert!(write_atomic(&path, "checkpoint").is_err());
         assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 1);
-        assert!(load_or_create(None, &path).is_err());
+        assert!(load_or_create(None, &path, None).is_err());
     }
 }

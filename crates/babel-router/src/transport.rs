@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::path::Path;
@@ -39,7 +40,9 @@ impl InterfaceSocket {
         let index = interface_index(name)?;
         let mtu = interface_mtu(name)?;
         payload_budget_for_transport(mtu, transport)?;
-        let addresses = interface_addresses(name)?;
+        let addresses = interface_addresses([name])?
+            .remove(name)
+            .unwrap_or_default();
         let available = addresses.iter().any(|address| match (transport, address) {
             (ControlTransport::Ipv6, IpAddr::V6(ip)) => ip.is_unicast_link_local(),
             (ControlTransport::Ipv4, IpAddr::V4(ip)) => {
@@ -188,14 +191,17 @@ impl InterfaceSocket {
 }
 
 /// Read live interface addresses without shelling out or importing daemon netlink types.
-pub(crate) fn interface_addresses(name: &str) -> io::Result<Vec<IpAddr>> {
+pub(crate) fn interface_addresses<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+) -> io::Result<HashMap<&'a str, Vec<IpAddr>>> {
     #[cfg(target_os = "linux")]
     {
-        let mut addresses = Vec::new();
+        let mut interfaces: HashMap<_, _> =
+            names.into_iter().map(|name| (name, Vec::new())).collect();
         for item in nix::ifaddrs::getifaddrs().map_err(io::Error::from)? {
-            if item.interface_name != name {
+            let Some(addresses) = interfaces.get_mut(item.interface_name.as_str()) else {
                 continue;
-            }
+            };
             if let Some(address) = item.address {
                 if let Some(v4) = address.as_sockaddr_in() {
                     addresses.push(IpAddr::V4(v4.ip()));
@@ -205,13 +211,15 @@ pub(crate) fn interface_addresses(name: &str) -> io::Result<Vec<IpAddr>> {
                 }
             }
         }
-        addresses.sort();
-        addresses.dedup();
-        Ok(addresses)
+        for addresses in interfaces.values_mut() {
+            addresses.sort();
+            addresses.dedup();
+        }
+        Ok(interfaces)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = name;
+        let _ = names;
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "babel-router currently supports Linux interfaces only",

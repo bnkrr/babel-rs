@@ -28,9 +28,8 @@ retain a rollback path.
 
 - [MAC](mac.md) authenticates routing messages without providing confidentiality.
   DTLS is not implemented.
-- Abrupt restarts can need minutes to converge. Daemon state and `SequenceStore`
-  provide orderly-exit checkpoints; embedding hosts own stable identity and
-  restart policy. See [Embedding](embedding.md#export-and-shutdown-responsibilities).
+- The daemon reserves restart sequences in blocks of 32. Missing or stale
+  state can require minutes of recovery. Embedding hosts own their restart policy. See [Embedding](embedding.md#export-and-shutdown-responsibilities).
 - [Linux SADR](sadr.md) needs integration with external routes and policy rules.
   Materialization can grow quadratically; netlink changes are not atomic.
 - Custom exporters must implement source-specific forwarding or gate unsupported

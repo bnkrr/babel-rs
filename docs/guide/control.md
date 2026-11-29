@@ -32,8 +32,9 @@ The read-only commands are `status`, `interfaces`, `neighbors`, and `routes`.
 `routes` reports selected routes and accepts exact `destination`, `source`, and
 `interface` filters. `reload` parses a complete config candidate, keeps the
 prior active configuration on rejection, and returns its committed generation
-and SHA-256 digest. `shutdown` acknowledges and flushes its response before
-initiating the same graceful path used by SIGINT and SIGTERM.
+and SHA-256 digest. `shutdown` returns an acceptance response. The daemon
+starts the same orderly cleanup used by SIGINT and SIGTERM while the control
+connection flushes that response.
 
 `status.route_generation` identifies the currently selected RIB snapshot. The
 `status.export` object reports Linux export progress:
@@ -71,8 +72,8 @@ control availability, not successful export of the current RIB.
 `status.shutdown_timeout_ms` reports the currently committed daemon-wide
 shutdown budget (default 5000 ms); a successful reload can change it.
 `status.sequence_number` is the current in-memory sequence number for local
-origins (not an interface's Hello sequence). It is checkpointed only on orderly
-shutdown; the running state file contains no sequence number.
+origins (not an interface's Hello sequence). The daemon's state file records the reserved
+restart sequence. Orderly shutdown saves the exact next sequence.
 `status` also reports effective admission `limits`, current `candidates`,
 `sources`, `pending_requests`, `unreachable_routes`, and cumulative rejection
 counters. Each neighbor reports its candidate occupancy and rejected Update

@@ -32,8 +32,8 @@
 //!
 //! Embedders own stable identity and restart policy: the default initial sequence
 //! is zero and the default [`SequenceStore`] is a no-op. No runtime sequence change
-//! waits for persistence. Orderly shutdown retracts origins, attempts one bounded
-//! checkpoint, waits for in-flight export, then calls [`RouteExporter::shutdown`].
+//! waits for persistence. Orderly shutdown checkpoints alongside network cleanup,
+//! which retracts origins, waits for in-flight export, then calls [`RouteExporter::shutdown`].
 //! [`RouterHandle::request_restart`] skips retractions and calls
 //! [`RouteExporter::retain`] instead; the host owns subsequent FIB recovery.
 //! The total cleanup budget defaults to five seconds. Checkpoint, cleanup and

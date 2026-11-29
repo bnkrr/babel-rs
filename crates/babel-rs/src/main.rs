@@ -19,6 +19,7 @@ mod interfaces;
 mod linux;
 mod ownership;
 mod policy;
+mod rotating_log;
 mod shutdown;
 mod state;
 
@@ -48,6 +49,9 @@ enum CliCommand {
         config: PathBuf,
         #[arg(long)]
         control_socket: Option<PathBuf>,
+        /// Write daemon logs here, keeping the current and previous 1 MiB files.
+        #[arg(long, env = "BABEL_RS_LOG_FILE")]
+        log_file: Option<PathBuf>,
     },
     Check {
         #[arg(long)]
@@ -89,6 +93,7 @@ enum Mode {
     Run {
         config: PathBuf,
         control_socket: Option<PathBuf>,
+        log_file: Option<PathBuf>,
     },
     Check(PathBuf),
     Request {
@@ -106,14 +111,36 @@ enum ServiceExit {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
-    match mode(Args::parse())? {
+    let mode = mode(Args::parse())?;
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env());
+    if let Mode::Run {
+        log_file: Some(path),
+        ..
+    } = &mode
+    {
+        let writer = rotating_log::RotatingLog::new(path);
+        subscriber
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(writer))
+            .init();
+    } else {
+        subscriber.init();
+    }
+    match mode {
         Mode::Run {
             config,
             control_socket,
-        } => run_daemon(config, control_socket).await,
+            log_file,
+        } => {
+            let result = run_daemon(config, control_socket).await;
+            if log_file.is_some()
+                && let Err(error) = &result
+            {
+                tracing::error!(%error, "Babel daemon stopped");
+            }
+            result
+        }
         Mode::Check(path) => {
             Config::load(&path)?;
             Ok(())
@@ -135,8 +162,10 @@ fn mode(args: Args) -> Result<Mode, Box<dyn std::error::Error>> {
         Some(CliCommand::Run {
             config,
             control_socket,
+            log_file,
         }) => Mode::Run {
             config,
+            log_file,
             control_socket: Some(
                 control_socket.unwrap_or_else(|| PathBuf::from(DEFAULT_CONTROL_SOCKET)),
             ),
@@ -165,6 +194,7 @@ fn mode(args: Args) -> Result<Mode, Box<dyn std::error::Error>> {
                 )
             })?,
             control_socket: args.control_socket,
+            log_file: None,
         },
     };
     Ok(value)
@@ -192,6 +222,7 @@ async fn run_daemon(
     let state = state::load_or_create(
         active_config.router_id.as_deref(),
         PathBuf::from(&active_config.state_file).as_path(),
+        Some(Arc::clone(&protocol_ownership)),
     )?;
     let exporter = LinuxExporter::new(
         active_config.export.clone(),
@@ -209,7 +240,7 @@ async fn run_daemon(
     let mut builder = BabelRouter::builder()
         .router_id(state.router_id)
         .sequence_number(state.sequence_number)
-        .sequence_store(state.store.with_ownership(Arc::clone(&protocol_ownership)))
+        .sequence_store(state.store)
         .route_selection(active_config.route_selection.into())
         .limits(active_config.limits.effective())
         .exporter(exporter.clone())
@@ -340,6 +371,12 @@ async fn run_daemon(
         warn!(%error, "daemon stopping after failure");
     }
     let cleanup: Result<(), shutdown::TimedOut> = async {
+        let _ = services_shutdown.send(true);
+        if retain {
+            handle.request_restart();
+        } else {
+            handle.shutdown();
+        }
         if let Some(response_flushed) = response_flushed {
             let _ = deadline
                 .wait(
@@ -347,12 +384,6 @@ async fn run_daemon(
                     tokio::time::timeout(Duration::from_secs(1), response_flushed),
                 )
                 .await?;
-        }
-        let _ = services_shutdown.send(true);
-        if retain {
-            handle.request_restart();
-        } else {
-            handle.shutdown();
         }
         if !router_finished
             && let Err(error) = deadline

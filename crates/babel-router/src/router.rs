@@ -548,8 +548,8 @@ impl BabelRouterBuilder {
         self.sequence_number = value;
         self
     }
-    /// Save the final sequence number once during orderly shutdown. Runtime
-    /// changes remain in memory. Checkpoint errors/timeouts are reported after
+    /// Observe local sequence advances and save the final sequence on orderly
+    /// shutdown. Checkpoint errors/timeouts are reported after
     /// cleanup; see [`SequenceStore`] for cancellation details.
     pub fn sequence_store(mut self, value: impl SequenceStore) -> Self {
         self.sequence_store = Some(Arc::new(value));

@@ -209,8 +209,10 @@ joins. Expiry cancels owned tasks and returns `RouterError::ShutdownTimeout`;
 external state may require repair on restart. Custom callbacks must yield during
 I/O; an async deadline cannot preempt arbitrary synchronous blocking code.
 
-`SequenceStore` remains an orderly-exit checkpoint, with no runtime writes and a
-one-second cap inside that overall budget. A failed/timed-out checkpoint does not
+The optional `SequenceStore::sequence_changed` callback receives the latest
+local sequence after an engine event and must return immediately. A store can
+queue background writes. Its orderly `persist` call runs concurrently with
+network cleanup and has a one-second cap inside the overall budget. A failed/timed-out checkpoint does not
 skip route cleanup, but is returned afterward as `RouterError::SequenceStore`.
 Final exporter errors return `RouterError::Cleanup` (taking precedence over a
 checkpoint failure); runtime task failures return `RouterError::Task`. Successful

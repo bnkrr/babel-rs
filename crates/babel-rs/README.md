@@ -45,6 +45,12 @@ babel-rs check --config babel-rs.toml
 sudo babel-rs run --config babel-rs.toml
 ```
 
+By default daemon logs go to stdout. To keep a bounded file, pass
+`--log-file PATH` to `run` or set `BABEL_RS_LOG_FILE`. Use a dedicated path
+in an existing writable directory for each daemon. Babel appends to the
+current file and rotates it to `PATH.1`, keeping at most 1 MiB in each file
+across process restarts. `RUST_LOG` controls verbosity for either output.
+
 From another terminal:
 
 ```sh
@@ -73,7 +79,7 @@ and leaves other protocols' routes alone.
 - Source views support overlapping prefixes and destination-first lookup.
   Integration with connected/static routes and other Linux policy rules belongs
   to the host. Netlink reconciliation is not an atomic FIB transaction.
-- Abrupt restart can require minutes to recover retained sequence history.
+- Missing or stale sequence reservations can require minutes of recovery after a crash.
   Await orderly shutdown where possible and monitor export health and forwarding.
 
 ## Documentation
