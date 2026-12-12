@@ -114,7 +114,10 @@ pub(super) fn source_views_with_recovery(
         .collect();
     let mut used: HashSet<_> = views.iter().map(|v| v.table).collect();
     allocated.retain(|source, table| {
-        sources.contains(source) && *table >= export.source_table_base && !used.contains(table)
+        sources.contains(source)
+            && crate::config::usable_table(*table)
+            && *table >= export.source_table_base
+            && !used.contains(table)
     });
     used.extend(allocated.values().copied());
     let mut next = export.source_table_base;
@@ -122,7 +125,7 @@ pub(super) fn source_views_with_recovery(
         let table = if let Some(table) = allocated.get(&source) {
             *table
         } else {
-            while used.contains(&next) {
+            while !crate::config::usable_table(next) || used.contains(&next) {
                 next = next
                     .checked_add(1)
                     .ok_or_else(|| LinuxError::InvalidRoute("source table IDs exhausted".into()))?;

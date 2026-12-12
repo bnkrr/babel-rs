@@ -40,7 +40,8 @@ identifiers and can change after restart. Stale owned rules are removed before
 reusing tables, and orderly shutdown removes owned routes and rules.
 
 Reserve free routing table IDs from `source_table_base` upward for this daemon;
-allocation skips explicitly configured tables. The exporter owns routes/rules
+allocation skips explicitly configured tables and IDs 253–255. Use a nonzero,
+nonreserved 32-bit base with enough space before the end of the range. The exporter owns routes/rules
 by protocol and does not delete another protocol's entries. Do not put foreign
 routes in automatic tables: those entries participate in the kernel lookup.
 
@@ -48,17 +49,21 @@ Source rules use priority `source_rule_priority + 128 - source_prefix_length`.
 More-specific source views therefore run earlier. Disjoint sources of equal
 length may share a priority because they cannot both match one packet. Put this
 priority range before ordinary/default-table lookups; the daemon leaves the
-host's local and other policy rules alone. The base must be in 1..=32638.
+host's local and other policy rules alone. On a host where main has priority
+32766, a base of at most 32638 leaves room for every nonzero source prefix.
+Custom layouts can choose a different nonzero base. The resulting managed
+priorities must fit in 32 bits, including the automatic maximum offset of 127.
 In automatic mode, a per-view `rule_priority` must equal this formula. Adjust
 the shared base to integrate with an existing policy-rule arrangement.
 
 Set `automatic_sources = false` to allocate only explicit views.
 `manage_rules = false` also disables automatic allocation; an external manager
-then owns rules and must preserve the same ordering. In either static mode,
+then owns rules and must preserve the same ordering. Priority settings are
+ignored in this mode. In either static mode,
 the daemon's import/announcement policy rejects nonzero source prefixes without
 an exact configured view. Ancestor coverage alone is insufficient: it would
 apply more-specific routes to the wrong sources. Overlapping configured views
-remain supported, and explicit priorities are validated for their ordering.
+remain supported. Managed priorities are checked for correct ordering.
 Export-policy reload reevaluates the routing policy as well as kernel state.
 
 Explicit views can optionally filter finite logical routes before resolving

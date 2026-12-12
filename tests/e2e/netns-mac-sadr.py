@@ -167,8 +167,14 @@ def sadr_transit(daemon):
         lab.wait("sadr-static-uncovered-sources-filtered", lambda: lab.control(0, "status")["selected_routes"] == 0)
         assert len(lab.control(0, "neighbors")) == 2
         assert all(unreachable(s, d) for s, d in cases)
-        configure(lab, 0, managed=True); reload(lab, 0)
+        configure(lab, 0, managed=True)
+        # Exercise the full table ID in route creation, rules, lookups and cleanup.
+        config.write_text(config.read_text().replace("[export]", "[export]\nsource_table_base = 2147483648"))
+        reload(lab, 0)
         lab.wait("sadr-automatic-views-restored", lambda: all(lookup(s, d, "lanB") for s, d in cases))
+        for family in ["-4", "-6"]:
+            rules = json.loads(lab.ip(0, family, "-N", "-j", "rule", "show").stdout)
+            assert any(int(r.get("table", 0)) >= 2147483648 for r in rules), rules
         router = lab.processes.pop(0)
         router.terminate(); router.wait(timeout=6)
         for family in ["-4", "-6"]:

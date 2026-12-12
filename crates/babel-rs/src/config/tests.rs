@@ -182,8 +182,11 @@ rule_priority = 100
         Config::parse(&text.replace("automatic_sources = false", "automatic_sources = true")),
         Err(ConfigError::AutomaticSourceConfig)
     ));
+    // Explicit priorities do not consume a shared base.
+    let zero_base = text.replace("source_rule_priority = 500", "source_rule_priority = 0");
+    Config::parse(&zero_base).unwrap();
     assert!(matches!(
-        Config::parse(&text.replace("source_rule_priority = 500", "source_rule_priority = 0")),
+        Config::parse(&zero_base.replace("rule_priority = 100", "")),
         Err(ConfigError::SourcePriorityRange)
     ));
     let auto = Config::parse(
@@ -526,4 +529,36 @@ fn recovery_configuration_defaults_and_validation() {
     assert!(!default.reload_identity_matches(&disabled));
     assert!(Config::parse(&format!("restart_recovery_seconds = 86401\n{base}")).is_err());
     assert!(Config::parse(&format!("shutdown_policy = \"expire\"\n{base}")).is_err());
+}
+
+#[test]
+fn priority_validation_follows_rule_ownership_and_actual_offsets() {
+    let external = r#"
+interfaces=[]
+[export]
+manage_rules=false
+source_rule_priority=40000
+[[export.views]]
+table=201
+source="10.0.0.0/8"
+rule_priority=10
+[[export.views]]
+table=202
+source="10.2.0.0/16"
+rule_priority=20
+"#;
+    Config::parse(external).unwrap();
+    Config::parse(&external.replace("rule_priority=10", "rule_priority=0")).unwrap();
+    assert!(Config::parse(&external.replace("table=202", "table=201")).is_err());
+    let auto = "interfaces=[]\n[export]\nsource_table_base=2147483648\nsource_rule_priority=40000\n[[export.views]]\ntable=201";
+    Config::parse(auto).unwrap();
+    for table in [0, 253, 254, 255] {
+        assert!(Config::parse(&auto.replace("2147483648", &table.to_string())).is_err());
+    }
+    Config::parse(&auto.replace("40000", &(u32::MAX - 127).to_string())).unwrap();
+    assert!(Config::parse(&auto.replace("40000", &(u32::MAX - 126).to_string())).is_err());
+    let manual = "interfaces=[]\n[export]\nautomatic_sources=false\nsource_rule_priority=4294967295\n[[export.views]]\ntable=201";
+    Config::parse(manual).unwrap();
+    Config::parse(&format!("{manual}\nsource='fd00::1/128'")).unwrap();
+    assert!(Config::parse(&format!("{manual}\nsource='fd00::/127'")).is_err());
 }

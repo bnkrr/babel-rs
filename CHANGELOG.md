@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.8.4
+
+- Validate policy rule priorities only when the daemon manages those rules.
+  An external rule manager remains responsible for source prefix ordering.
+- Allow automatic source tables across the nonreserved 32-bit ID space.
+  Allocation skips reserved and explicitly configured tables and reports
+  exhaustion before wrapping. Managed rule priorities are checked against
+  the prefix offsets actually used.
+
+**Upgrade and rollback.** Existing configurations work unchanged. When using
+a custom priority range, place source rules before the host's ordinary lookups.
+Before downgrading, restore table and priority settings accepted by the older
+binary, including any dormant priority fields.
+
 ## 0.8.3
 
 - Reserve origin sequence numbers in blocks of 32 so repeated crashes can

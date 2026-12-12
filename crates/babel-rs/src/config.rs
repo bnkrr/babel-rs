@@ -461,6 +461,10 @@ fn default_source_rule_priority() -> u32 {
     10_000
 }
 
+pub(crate) fn usable_table(table: u32) -> bool {
+    !matches!(table, 0 | 253..=255)
+}
+
 impl Export {
     pub fn rule_priority(&self, view: &ExportView) -> u32 {
         view.rule_priority.unwrap_or_else(|| {
@@ -528,10 +532,12 @@ pub enum ConfigError {
     #[error("overlapping source views must query the more-specific source first: {0} and {1}")]
     SourceRuleOrder(IpNet, IpNet),
     #[error(
-        "automatic source views require default rule priorities and source_table_base in 256..=2147483647"
+        "automatic source views require default rule priorities and a nonreserved source_table_base"
     )]
     AutomaticSourceConfig,
-    #[error("source_rule_priority must be in 1..=32638 and explicit priorities must be nonzero")]
+    #[error(
+        "managed source rule priorities must be nonzero and fit in u32 after adding the prefix offset"
+    )]
     SourcePriorityRange,
     #[error("rule_priority is only valid on a source-specific export view")]
     OrdinaryRulePriority,
@@ -603,34 +609,39 @@ impl Config {
         if self.export.views.is_empty() {
             return Err(ConfigError::NoExportViews);
         }
-        if self.export.automatic_sources()
-            && (!(256..=0x7fff_ffff).contains(&self.export.source_table_base)
-                || self.export.views.iter().any(|v| {
-                    v.rule_priority.is_some_and(|p| {
-                        p != self.export.rule_priority(&ExportView {
-                            rule_priority: None,
-                            filter: Default::default(),
-                            ..v.clone()
-                        })
-                    })
-                }))
-        {
+        let export = &self.export;
+        if export.automatic_sources() && !usable_table(export.source_table_base) {
             return Err(ConfigError::AutomaticSourceConfig);
         }
-        if self.export.source_rule_priority == 0
-            || self.export.source_rule_priority > 32_638
-            || self.export.views.iter().any(|v| v.rule_priority == Some(0))
-        {
+        // A source /0 is normalized to an ordinary view. The largest offset
+        // needed for automatically learned nonzero sources is therefore 127.
+        let base = export.source_rule_priority;
+        if export.automatic_sources() && (base == 0 || base.checked_add(127).is_none()) {
             return Err(ConfigError::SourcePriorityRange);
         }
         let mut views = HashSet::new();
         let mut source_tables = HashSet::new();
         for view in &self.export.views {
-            if view.table == 0 || matches!(view.table, 253..=255) {
+            if !usable_table(view.table) {
                 return Err(ConfigError::InvalidTable(view.table));
             }
-            if view.source.is_none() && view.rule_priority.is_some() {
-                return Err(ConfigError::OrdinaryRulePriority);
+            if export.manage_rules {
+                match (view.source, view.rule_priority) {
+                    (None, Some(_)) => return Err(ConfigError::OrdinaryRulePriority),
+                    (Some(_), Some(0)) => return Err(ConfigError::SourcePriorityRange),
+                    (Some(source), priority) => {
+                        let offset = u32::from(128 - source.prefix_len());
+                        if priority.is_none() && (base == 0 || base.checked_add(offset).is_none()) {
+                            return Err(ConfigError::SourcePriorityRange);
+                        }
+                        if export.automatic_sources()
+                            && priority.is_some_and(|p| p != base + offset)
+                        {
+                            return Err(ConfigError::AutomaticSourceConfig);
+                        }
+                    }
+                    _ => {}
+                }
             }
             let key = (view.table, view.source);
             if !views.insert(key) {
@@ -655,7 +666,8 @@ impl Config {
                     if l == r {
                         return Err(ConfigError::DuplicateView(l.to_string()));
                     }
-                    if prefixes_overlap(l, r)
+                    if export.manage_rules
+                        && prefixes_overlap(l, r)
                         && ((l.prefix_len() > r.prefix_len()
                             && self.export.rule_priority(left) >= self.export.rule_priority(right))
                             || (r.prefix_len() > l.prefix_len()

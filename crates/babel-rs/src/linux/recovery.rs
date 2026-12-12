@@ -284,6 +284,7 @@ fn eligible_rule(rule: &RuleIdentity, export: &Export) -> bool {
                 && v.table == rule.table
                 && export.rule_priority(v) == rule.priority
         }) || (export.automatic_sources()
+            && crate::config::usable_table(rule.table)
             && rule.table >= export.source_table_base
             && !export.views.iter().any(|v| v.table == rule.table)
             && export.rule_priority(&ExportView {

@@ -440,3 +440,23 @@ fn source_specificity_orders_finite_routes_and_tombstones_equally() {
         assert_eq!(routes[0].selected.is_none(), specific_is_unreachable);
     }
 }
+
+#[test]
+fn automatic_tables_skip_reserved_ids_and_stop_at_u32_max() {
+    let mut export = automatic_export();
+    let snapshot = RouteSnapshot {
+        routes: vec![
+            selected("192.0.2.0/24", Some("10.0.0.0/8"), 500),
+            selected("0.0.0.0/0", Some("10.1.0.0/16"), 100),
+        ],
+        ..Default::default()
+    };
+    for (base, expected) in [(252, [252, 256]), (u32::MAX - 1, [u32::MAX - 1, u32::MAX])] {
+        export.source_table_base = base;
+        let mut allocated = Default::default();
+        projection::source_views(&export, &snapshot, &mut allocated).unwrap();
+        assert_eq!(allocated.values().copied().collect::<Vec<_>>(), expected);
+    }
+    export.source_table_base = u32::MAX;
+    assert!(projection::source_views(&export, &snapshot, &mut Default::default()).is_err());
+}
