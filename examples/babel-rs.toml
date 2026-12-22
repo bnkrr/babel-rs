@@ -57,6 +57,12 @@ destination = "198.51.100.0/24"
 source = "10.0.0.0/8"
 metric = 0
 
+# Optional. Advertise local /32 and /128 addresses from exact interface names.
+# Use [[interfaces]] separately for links that should exchange Babel packets.
+# [[redistribute]]
+# interfaces = ["svc0", "svc1"]
+# metric = 0
+
 # Required Linux export policy. Reserve this protocol for this daemon only.
 [export]
 protocol = 203

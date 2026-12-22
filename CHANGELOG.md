@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Add optional `[[redistribute]]` sections to advertise and withdraw local
+  IPv4 and IPv6 host addresses on named Linux interfaces. Existing
+  configurations work unchanged. Remove these sections before downgrading.
+
 ## 0.8.4
 
 - Validate policy rule priorities only when the daemon manages those rules.

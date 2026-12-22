@@ -31,6 +31,8 @@ pub struct Config {
     #[serde(default)]
     pub origins: Vec<Origin>,
     #[serde(default)]
+    pub redistribute: Vec<Redistribute>,
+    #[serde(default)]
     pub policy: crate::policy::Policies,
     pub export: Export,
 }
@@ -421,6 +423,14 @@ impl BaseMetricConfig {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
+pub struct Redistribute {
+    pub interfaces: Vec<String>,
+    #[serde(default)]
+    pub metric: u16,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Origin {
     pub destination: IpNet,
     pub source: Option<IpNet>,
@@ -517,6 +527,8 @@ pub enum ConfigError {
     MixedAddressFamilies,
     #[error("origin {0:?} is duplicated")]
     DuplicateOrigin(RouteKey),
+    #[error("redistribute.interfaces must list unique, exact Linux interface names")]
+    InvalidRedistributeInterfaces,
     #[error("origin metric must be below Babel infinity")]
     InvalidOriginMetric,
     #[error("export protocol must not be zero")]
@@ -677,6 +689,24 @@ impl Config {
                         return Err(ConfigError::SourceRuleOrder(l, r));
                     }
                 }
+            }
+        }
+        let mut names = HashSet::new();
+        for section in &self.redistribute {
+            if section.metric == babel_protocol::INFINITY {
+                return Err(ConfigError::InvalidOriginMetric);
+            }
+            if section.interfaces.is_empty()
+                || section.interfaces.iter().any(|name| {
+                    name.is_empty()
+                        || name.len() >= libc::IFNAMSIZ
+                        || matches!(name.as_str(), "." | "..")
+                        || name.contains(['*', '?', '/', ':', '\0'])
+                        || name.contains(char::is_whitespace)
+                        || !names.insert(name)
+                })
+            {
+                return Err(ConfigError::InvalidRedistributeInterfaces);
             }
         }
         let mut origins = HashSet::new();

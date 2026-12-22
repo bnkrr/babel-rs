@@ -2,13 +2,14 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use babel_router::{RouterError, RouterHandle};
 use futures::StreamExt;
 use rtnetlink::{MulticastGroup, new_multicast_connection};
 use thiserror::Error;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
@@ -41,6 +42,7 @@ pub enum InterfaceManagerError {
 pub async fn run(
     router: RouterHandle,
     mut config: watch::Receiver<Config>,
+    origin_refresh: Arc<Notify>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), InterfaceManagerError> {
     let (connection, _monitor_handle, mut messages) = new_multicast_connection(&[
@@ -75,6 +77,9 @@ pub async fn run(
             _ = interval.tick() => {}
         }
         let desired = config.borrow().clone();
+        if !desired.redistribute.is_empty() {
+            origin_refresh.notify_one();
+        }
         if let Err(error) = reconcile(&router, &desired, &mut attached).await {
             if matches!(error, InterfaceManagerError::RouterStopped) {
                 return Err(error);

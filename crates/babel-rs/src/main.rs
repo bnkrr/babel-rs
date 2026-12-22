@@ -1,15 +1,14 @@
-use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use babel_router::{BabelRouter, RouteExporter, RouteKey, RouteSnapshot, RouterHandle};
+use babel_router::{BabelRouter, RouteExporter, RouteSnapshot, RouterHandle};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{RwLock, mpsc, watch};
+use tokio::sync::{Notify, RwLock, mpsc, watch};
 use tokio::task::JoinSet;
 use tracing::{info, warn};
 
@@ -17,6 +16,7 @@ mod config;
 mod control;
 mod interfaces;
 mod linux;
+mod origins;
 mod ownership;
 mod policy;
 mod rotating_log;
@@ -245,8 +245,8 @@ async fn run_daemon(
         .limits(active_config.limits.effective())
         .exporter(exporter.clone())
         .route_policy(Arc::new(policy::DaemonPolicy::new(&active_config)));
-    for origin in &active_config.origins {
-        builder = builder.originate(origin.key()?, origin.metric);
+    for (key, metric) in origins::snapshot(&active_config).await? {
+        builder = builder.originate(key, metric);
     }
     let router = builder
         .shutdown_timeout(std::time::Duration::from_millis(u64::from(
@@ -270,11 +270,13 @@ async fn run_daemon(
     let control_enabled = control_socket.is_some();
     let _command_keepalive = command_tx.clone();
     let mut services = JoinSet::new();
+    let origin_refresh = Arc::new(Notify::new());
     {
         let handle = handle.clone();
         let shutdown = shutdown_rx.clone();
+        let refresh = Arc::clone(&origin_refresh);
         services.spawn(async move {
-            ServiceExit::Interfaces(interfaces::run(handle, config_rx, shutdown).await)
+            ServiceExit::Interfaces(interfaces::run(handle, config_rx, refresh, shutdown).await)
         });
     }
     {
@@ -308,6 +310,17 @@ async fn run_daemon(
                     router_finished = true;
                     break result.map_err(|error| Box::new(error) as _);
                 },
+                // Coalesce link/address events and serialize snapshots with reloads.
+                _ = origin_refresh.notified() => {
+                    match origins::snapshot(&active_config).await {
+                        Ok(origins) => {
+                            if let Err(error) = handle.replace_origins(origins).await {
+                                break Err(Box::new(error) as _);
+                            }
+                        }
+                        Err(error) => warn!(%error, "address redistribution failed; retrying"),
+                    }
+                }
                 value = hangup.recv() => {
                     if value.is_none() {
                         break Err(Box::new(io::Error::new(io::ErrorKind::BrokenPipe, "SIGHUP signal stream ended")) as _);
@@ -494,7 +507,7 @@ async fn reload(
         )));
     }
 
-    let new_origins = origin_map(&candidate)?;
+    let new_origins = origins::snapshot(&candidate).await?;
     exporter.recovery_interfaces(&candidate).await?;
     router
         .set_shutdown_timeout(std::time::Duration::from_millis(u64::from(
@@ -504,9 +517,7 @@ async fn reload(
     // Commit the protocol-owned origins in one serialized engine event.  No
     // observer sees the candidate configuration before all validation has
     // completed, and removed origins share one sequence transition.
-    router
-        .replace_origins(new_origins.into_iter().collect())
-        .await?;
+    router.replace_origins(new_origins).await?;
     if active.export != candidate.export || active.policy != candidate.policy {
         router
             .replace_route_policy(Arc::new(policy::DaemonPolicy::new(&candidate)))
@@ -520,14 +531,6 @@ async fn reload(
         .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "interface manager stopped"))?;
     *active = candidate;
     Ok(digest)
-}
-
-fn origin_map(config: &Config) -> Result<BTreeMap<RouteKey, u16>, config::ConfigError> {
-    config
-        .origins
-        .iter()
-        .map(|origin| Ok((origin.key()?, origin.metric)))
-        .collect()
 }
 
 fn load_config(path: &Path) -> Result<(Config, String), Box<dyn std::error::Error>> {

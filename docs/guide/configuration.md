@@ -51,6 +51,40 @@ sudo ip -6 rule del priority 20000 table 20000
 
 Source views and their ordering are described in [SADR](sadr.md).
 
+## Redistributing local addresses
+
+Use `[[redistribute]]` to advertise the local addresses of selected Linux
+interfaces. For example, a service manager can add an address to `svc0` while
+the service is healthy and remove it on failure.
+
+```toml
+[[redistribute]]
+interfaces = ["svc0", "svc1"]
+metric = 0
+```
+
+Each section needs at least one exact interface name. List each name once
+across all sections. The metric defaults to zero and accepts 0 through 65534.
+Omitting the sections disables address redistribution. Only `[[interfaces]]`
+selects links for Babel packets and neighbors.
+
+The daemon advertises individual IPv4 `/32` and IPv6 `/128` routes, even for
+addresses assigned with shorter prefixes. It uses the local side of a
+point-to-point address. Addresses must be valid, global-scope unicast on
+administratively up interfaces. Private IPv4 and IPv6 ULA addresses qualify.
+Link-local, loopback, tentative, expired and failed-DAD addresses are excluded.
+A deprecated address remains eligible until its valid lifetime ends.
+
+The daemon reads the current addresses on startup and reload, monitors link
+and address events, and rescans every two seconds. Missing interfaces are
+allowed. Removing an address or losing the interface withdraws that origin
+unless another configured interface or an explicit `[[origins]]` entry still
+provides it. An explicit ordinary host origin wins, followed by the lowest
+metric among interfaces. Source-specific origins remain independent.
+`policy.announce` applies to these hosts as locally originated routes.
+Multiple nodes can advertise the same host for anycast. On failure, remove
+the local address so Linux can forward traffic to the remaining node.
+
 ## Route policies
 
 Policies are optional. By default the daemon accepts protocol-valid routes,

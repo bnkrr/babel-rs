@@ -562,3 +562,25 @@ rule_priority=20
     Config::parse(&format!("{manual}\nsource='fd00::1/128'")).unwrap();
     assert!(Config::parse(&format!("{manual}\nsource='fd00::/127'")).is_err());
 }
+
+#[test]
+fn redistribution_is_explicit_and_independent_of_babel_interfaces() {
+    let base = "[[interfaces]]\nmatch = [\"lan*\"]\n[export]\n[[export.views]]\ntable = 201\n";
+    let original = Config::parse(base).unwrap();
+    assert!(original.redistribute.is_empty());
+    let section = "[[redistribute]]\ninterfaces = [\"svc0\", \"svc1\"]\n";
+    let changed = Config::parse(&format!("{base}{section}")).unwrap();
+    assert_eq!(changed.redistribute[0].metric, 0);
+    assert!(changed.effective_interface("svc0").is_none());
+    assert!(original.reload_identity_matches(&changed));
+    for invalid in [
+        "interfaces = []",
+        "interfaces = [\"\"]",
+        "interfaces = [\"svc*\"]",
+        "interfaces = [\"svc0\"]",
+        "interfaces = [\"svc2\"]\nmetric = 65535",
+        "interfaces = [\"svc2\"]\nunknown = 1",
+    ] {
+        assert!(Config::parse(&format!("{base}{section}[[redistribute]]\n{invalid}")).is_err());
+    }
+}
