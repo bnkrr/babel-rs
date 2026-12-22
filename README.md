@@ -10,7 +10,7 @@ belong to the host. babeld and BIRD are interoperability peers, not dependencies
 
 ## Status
 
-Version **0.8.3 is usable for routing and embedding** within the documented
+Version **0.8.5 is usable for routing and embedding** within the documented
 [platform support and operational limits](docs/guide/support.md).
 
 Most of this project's code was written by **OpenAI Codex**. Tests and RFC review
@@ -38,6 +38,7 @@ daemon. See [platform support](docs/guide/support.md) for the tested scope.
   destination-first Linux forwarding.
 - Wired, ETX, and RTT-based link costs; configurable route-selection hysteresis.
 - Optional HMAC-SHA256 or BLAKE2s-128 authentication, replay protection, and key rotation.
+- Optional [address redistribution](docs/guide/configuration.md#redistributing-local-addresses) from named interfaces for host routes and anycast.
 - Dynamic interface attachment, configuration reload, route-table reconciliation,
   bounded resource queues, and status inspection.
 - Independent daemon rules for route import, announcement, and installation

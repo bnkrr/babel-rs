@@ -1,10 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.8.5
 
 - Add optional `[[redistribute]]` sections to advertise and withdraw local
-  IPv4 and IPv6 host addresses on named Linux interfaces. Existing
-  configurations work unchanged. Remove these sections before downgrading.
+  IPv4 and IPv6 host addresses on named Linux interfaces. The daemon tracks
+  address expiry, interface removal and recreation. Multiple nodes may
+  advertise the same service address for anycast.
+
+**Upgrade and rollback.** Existing configurations work unchanged. To enable
+[address redistribution](docs/guide/configuration.md#redistributing-local-addresses),
+list the source interfaces explicitly. Remove these sections before downgrading.
 
 ## 0.8.4
 
