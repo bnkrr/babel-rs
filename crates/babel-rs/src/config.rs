@@ -426,7 +426,21 @@ impl BaseMetricConfig {
 pub struct Redistribute {
     pub interfaces: Vec<String>,
     #[serde(default)]
-    pub metric: u16,
+    pub metric: RedistributionMetric,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+pub enum RedistributionMetric {
+    #[serde(rename = "address")]
+    Address,
+    #[serde(untagged)]
+    Fixed(u16),
+}
+
+impl Default for RedistributionMetric {
+    fn default() -> Self {
+        Self::Fixed(0)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -693,7 +707,7 @@ impl Config {
         }
         let mut names = HashSet::new();
         for section in &self.redistribute {
-            if section.metric == babel_protocol::INFINITY {
+            if section.metric == RedistributionMetric::Fixed(babel_protocol::INFINITY) {
                 return Err(ConfigError::InvalidOriginMetric);
             }
             if section.interfaces.is_empty()

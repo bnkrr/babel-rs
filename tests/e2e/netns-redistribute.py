@@ -78,6 +78,28 @@ destination = {{ prefix = "{blocked}", match = "exact" }}
         reload(section)
         lab.wait("reload-restores-redistribution", both)
         normal = routes()[service4]["metric"]
+
+        def set_metrics(v4, v6):
+            lab.ip(1, "addr", "replace", "198.51.100.53/24", "dev", "svc",
+                   "metric", str(v4), "noprefixroute")
+            lab.ip(1, "-6", "addr", "replace", "2001:db8:53::1/64", "dev", "svc",
+                   "metric", str(v6), "nodad", "noprefixroute")
+
+        def metrics():
+            current = routes()
+            return tuple(current[p]["metric"] - normal for p in (service4, service6)
+                         if p in current)
+
+        set_metrics(1, 2048)
+        reload(section + 'metric = "address"\n')
+        lab.wait("address-metrics-on-reload", lambda: metrics() == (1, 2048))
+        set_metrics(2048, 1)
+        lab.wait("live-address-metrics", lambda: metrics() == (2048, 1))
+        set_metrics(1, 1)
+        lab.wait("address-metrics-recovered", lambda: metrics() == (1, 1))
+        reload(section + 'metric = 7\n')
+        lab.wait("fixed-metric-ignores-priority", lambda: metrics() == (7, 7))
+
         reload(section + f'[[origins]]\ndestination = "{service4}"\nmetric = 100\n')
         lab.wait("explicit-origin-wins", lambda: routes()[service4]["metric"] == normal + 100)
         lab.ip(1, "addr", "del", "198.51.100.53/24", "dev", "svc")

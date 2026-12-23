@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `[[redistribute]]` accepts `metric = "address"` to follow live Linux IPv4
+  and IPv6 address priorities. Omitted and numeric metrics stay fixed.
+  Use a numeric metric before downgrading to a daemon without this option.
+
 ## 0.8.5
 
 - Add optional `[[redistribute]]` sections to advertise and withdraw local

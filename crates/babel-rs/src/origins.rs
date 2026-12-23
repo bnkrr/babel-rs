@@ -8,7 +8,7 @@ use futures::TryStreamExt;
 use netlink_packet_route::address::{AddressAttribute, AddressFlags, AddressMessage, AddressScope};
 use netlink_packet_route::link::{LinkAttribute, LinkFlags};
 
-use crate::config::Config;
+use crate::config::{Config, RedistributionMetric};
 
 pub async fn snapshot(config: &Config) -> Result<Vec<(RouteKey, u16)>, Box<dyn std::error::Error>> {
     let mut origins = BTreeMap::new();
@@ -36,8 +36,8 @@ pub async fn snapshot(config: &Config) -> Result<Vec<(RouteKey, u16)>, Box<dyn s
         }
         let mut addresses = handle.address().get().execute();
         while let Some(address) = addresses.try_next().await? {
-            if let Some(&metric) = active.get(&address.header.index)
-                && let Some(ip) = usable_address(&address)
+            if let Some(&policy) = active.get(&address.header.index)
+                && let Some((ip, metric)) = address_origin(&address, policy)
             {
                 let key = RouteKey::new(ip.into(), None).expect("ordinary host route");
                 let best = origins.entry(key).or_insert(metric);
@@ -52,19 +52,21 @@ pub async fn snapshot(config: &Config) -> Result<Vec<(RouteKey, u16)>, Box<dyn s
     Ok(origins.into_iter().collect())
 }
 
-fn usable_address(message: &AddressMessage) -> Option<IpAddr> {
+fn address_origin(message: &AddressMessage, policy: RedistributionMetric) -> Option<(IpAddr, u16)> {
     if message.header.scope != AddressScope::Universe {
         return None;
     }
     let mut flags = AddressFlags::from_bits_retain(message.header.flags.bits().into());
     let mut local = None;
     let mut address = None;
+    let mut priority = 0;
     for attr in &message.attributes {
         match attr {
             AddressAttribute::Flags(value) => flags |= *value,
             AddressAttribute::CacheInfo(info) if info.ifa_valid == 0 => return None,
             AddressAttribute::Local(ip) => local = Some(*ip),
             AddressAttribute::Address(ip) => address = Some(*ip),
+            AddressAttribute::RoutePriority(value) => priority = *value,
             _ => {}
         }
     }
@@ -76,10 +78,18 @@ fn usable_address(message: &AddressMessage) -> Option<IpAddr> {
     if ip.is_loopback() || ip.is_multicast() || ip.is_unspecified() {
         return None;
     }
+    // IFA_RT_PRIORITY is a u32. Never wrap a high priority into a preferred route.
+    let metric = match policy {
+        RedistributionMetric::Fixed(value) => value,
+        RedistributionMetric::Address if priority < u32::from(babel_protocol::INFINITY) => {
+            priority as u16
+        }
+        RedistributionMetric::Address => return None,
+    };
     match ip {
         IpAddr::V4(v4) if v4.is_link_local() || matches!(v4.octets()[0], 0 | 240..=255) => None,
         IpAddr::V6(v6) if v6.is_unicast_link_local() || v6.to_ipv4_mapped().is_some() => None,
-        _ => Some(ip),
+        _ => Some((ip, metric)),
     }
 }
 
@@ -93,6 +103,26 @@ mod tests {
         msg.attributes
             .push(AddressAttribute::Address(value.parse().unwrap()));
         msg
+    }
+
+    fn usable_address(message: &AddressMessage) -> Option<IpAddr> {
+        address_origin(message, RedistributionMetric::Address).map(|(ip, _)| ip)
+    }
+
+    #[test]
+    fn address_priority_is_opt_in_and_must_fit_a_finite_metric() {
+        use RedistributionMetric::{Address, Fixed};
+        let mut msg = message("192.0.2.1");
+        let ip = "192.0.2.1".parse().unwrap();
+        assert_eq!(address_origin(&msg, Address), Some((ip, 0)));
+        for priority in [1, 2048, 65534, 65535, 65536] {
+            msg.attributes
+                .push(AddressAttribute::RoutePriority(priority));
+            let expected = (priority < 65535).then_some((ip, priority as u16));
+            assert_eq!(address_origin(&msg, Address), expected);
+            assert_eq!(address_origin(&msg, Fixed(96)), Some((ip, 96)));
+            msg.attributes.pop();
+        }
     }
 
     #[test]

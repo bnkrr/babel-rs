@@ -570,7 +570,16 @@ fn redistribution_is_explicit_and_independent_of_babel_interfaces() {
     assert!(original.redistribute.is_empty());
     let section = "[[redistribute]]\ninterfaces = [\"svc0\", \"svc1\"]\n";
     let changed = Config::parse(&format!("{base}{section}")).unwrap();
-    assert_eq!(changed.redistribute[0].metric, 0);
+    assert_eq!(
+        changed.redistribute[0].metric,
+        RedistributionMetric::Fixed(0)
+    );
+    let by_address = Config::parse(&format!("{base}{section}metric = \"address\"")).unwrap();
+    assert_eq!(
+        by_address.redistribute[0].metric,
+        RedistributionMetric::Address
+    );
+    assert!(changed.reload_identity_matches(&by_address));
     assert!(changed.effective_interface("svc0").is_none());
     assert!(original.reload_identity_matches(&changed));
     for invalid in [

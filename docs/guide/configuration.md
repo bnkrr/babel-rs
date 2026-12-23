@@ -59,14 +59,35 @@ the service is healthy and remove it on failure.
 
 ```toml
 [[redistribute]]
-interfaces = ["svc0", "svc1"]
+interfaces = ["node0"]
 metric = 0
+
+[[redistribute]]
+interfaces = ["svc0", "svc1"]
+metric = "address"
 ```
 
 Each section needs at least one exact interface name. List each name once
-across all sections. The metric defaults to zero and accepts 0 through 65534.
+across all sections. A numeric metric applies to every address in the section
+and defaults to zero. The finite range is 0 through 65534.
 Omitting the sections disables address redistribution. Only `[[interfaces]]`
 selects links for Babel packets and neighbors.
+
+With `metric = "address"`, the daemon reads each address's Linux
+`IFA_RT_PRIORITY` (`ip addr ... metric`). A missing priority gives metric 0.
+An address with priority 65535 or higher is excluded from this source.
+The address attribute works with `noprefixroute` and does not require an
+entry in the main table. Changing it updates the origin without a reload.
+
+For example, a service can increase its cost while degraded, then restore
+the preferred cost with the same command and `metric 1`. Use nonzero values
+for both states because Linux can leave an existing IPv6 priority unchanged
+when replacing it with zero.
+
+```sh
+ip -4 addr replace 192.0.2.53/32 dev svc0 metric 2048 noprefixroute
+ip -6 addr replace 2001:db8::53/128 dev svc0 metric 2048 noprefixroute
+```
 
 The daemon advertises individual IPv4 `/32` and IPv6 `/128` routes, even for
 addresses assigned with shorter prefixes. It uses the local side of a
@@ -82,8 +103,10 @@ unless another configured interface or an explicit `[[origins]]` entry still
 provides it. An explicit ordinary host origin wins, followed by the lowest
 metric among interfaces. Source-specific origins remain independent.
 `policy.announce` applies to these hosts as locally originated routes.
-Multiple nodes can advertise the same host for anycast. On failure, remove
-the local address so Linux can forward traffic to the remaining node.
+Multiple nodes can advertise the same host for anycast. A higher cost lets
+peers prefer another path. The originating host still delivers locally and
+advertises its own address. On failure, remove that address so Linux can
+forward traffic to the remaining node.
 
 ## Route policies
 

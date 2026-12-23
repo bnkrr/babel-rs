@@ -61,7 +61,7 @@ metric = 0
 # Use [[interfaces]] separately for links that should exchange Babel packets.
 # [[redistribute]]
 # interfaces = ["svc0", "svc1"]
-# metric = 0
+# metric = "address"  # follow Linux address priorities, or use a fixed integer (default 0)
 
 # Required Linux export policy. Reserve this protocol for this daemon only.
 [export]
