@@ -1,6 +1,6 @@
 # Protocol coverage
 
-This is the current implementation scope for babel-rs 0.8.5. It distinguishes
+This is the current implementation scope for babel-rs 0.8.6. It distinguishes
 mandatory behavior, recommendations, selected alternatives, and unsupported
 extensions. It is an implementation map, not a formal conformance certificate.
 

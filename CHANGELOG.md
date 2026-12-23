@@ -1,10 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.8.6
 
 - `[[redistribute]]` accepts `metric = "address"` to follow live Linux IPv4
   and IPv6 address priorities. Omitted and numeric metrics stay fixed.
-  Use a numeric metric before downgrading to a daemon without this option.
+  Changes to an address metric update its host route without a daemon reload.
+  Priorities of 65535 or higher exclude that address from redistribution.
+
+**Upgrade and rollback.** Existing configurations need no changes. To enable
+[per-address metrics](docs/guide/configuration.md#redistributing-local-addresses),
+set `metric = "address"` on selected interfaces. Restore a numeric metric
+before downgrading to a daemon without this option.
 
 ## 0.8.5
 
